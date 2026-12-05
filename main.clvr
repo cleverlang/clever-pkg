@@ -985,13 +985,14 @@ fun cmdInstall(fs: &mut Fs, net: &mut Net, rng: &mut Rng, clock: &mut Clock, htt
     return die(err, "${text(name)}@$ver has no programs ([[bin]] in its clever.toml): it is a library; use `clever-pkg add`")
   }
   for (i in 0u64 until bins.len) {
-    val b = bins[i].utf8
+    val bn = bins[i].share()
+    val b = bn.utf8
     var good = b.len > 0u64
     for (k in 0u64 until b.len) {
       val ch = b[k]
       if (!((ch >= 48u8 && ch <= 57u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || ch == 45u8 || ch == 95u8 || ch == 46u8)) { good = false }
     }
-    if (!good || b[0u64] == 46u8) { return die(err, "a program name that is not a plain file name: ${bins[i]}") }
+    if (!good || b[0u64] == 46u8) { return die(err, "a program name that is not a plain file name: $bn") }
   }
   val pk = js(root, "pkg")
   val rel = ub("pkgs/build/$pk-$ver")
