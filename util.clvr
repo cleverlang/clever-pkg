@@ -136,3 +136,16 @@ fun fmtBytes(n: U64): String {
 
 fun own(b: &Bytes): Bytes = b.toBuf()
 fun ub(s: &String): Bytes { var o = Bytes(); o.append(s.utf8); o }
+
+fun hexVal(c: U8): U64 =
+  if (c >= 48u8 && c <= 57u8) { (c - 48u8).toU64() } else if (c >= 97u8 && c <= 102u8) { (c - 87u8).toU64() }
+  else if (c >= 65u8 && c <= 70u8) { (c - 55u8).toU64() } else { 16u64 }
+
+// "Name: value\r\n"
+fun header(name: &Bytes, value: &Bytes): Bytes {
+  var b = name.toBuf()
+  b.append(b": ")
+  b.append(value)
+  b.append(b"\r\n")
+  b
+}
