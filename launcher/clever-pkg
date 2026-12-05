@@ -130,5 +130,68 @@ if [ "${1:-}" = publish ] && [ -z "${CLEVER_REGISTRY_TOKEN:-}" ] && [ -z "${CLEV
     export CLEVER_OIDC_TOKEN
 fi
 
-CLEVER_ROOT=$root CLEVER_PKG_CWD=$(rel "$cwd") CLEVER_PKG_HOME=$(rel "$dot") CLEVER_PKG_STORE=$(rel "$store") \
-    CLEVER_PKG_CA=$cas exec "$exe" "$@"
+run_client() {
+    CLEVER_ROOT=$root CLEVER_PKG_CWD=$(rel "$cwd") CLEVER_PKG_HOME=$(rel "$dot") CLEVER_PKG_STORE=$(rel "$store") \
+        CLEVER_PKG_CA=$cas "$exe" "$@"
+}
+
+# ---- installed programs: ~/.clever/pkgs/bin, one record per package in ~/.clever/pkgs/installed
+pkgs=$dot/pkgs
+record() { printf '%s/installed/%s' "$pkgs" "$(printf '%s' "$1" | sed 's#^@##; s#/#__#g')"; }
+path_hint() {
+    case ":${PATH:-}:" in *":$pkgs/bin:"*) ;; *)
+        printf '  add it to PATH:  export PATH="%s:$PATH"   (or: . ~/.clever/env)\n' "$pkgs/bin" ;;
+    esac
+}
+
+case ${1:-} in
+install)
+    mkdir -p "$pkgs/bin" "$pkgs/installed"
+    rm -f "$pkgs/.plan"
+    run_client "$@" || exit $?
+    [ -f "$pkgs/.plan" ] || die 'install: the client wrote no plan'
+    { read -r dir; read -r name; read -r ver; bins=$(cat); } < "$pkgs/.plan"
+    rm -f "$pkgs/.plan"
+    case $dir in pkgs/build/*) ;; *) die "install: a bad build directory in the plan: $dir" ;; esac
+    clv=${CLEVER:-}
+    [ -n "$clv" ] || clv=$(command -v clever 2>/dev/null || true)
+    [ -n "$clv" ] || { [ -x "$dot/bin/clever" ] && clv=$dot/bin/clever; }
+    [ -n "$clv" ] || die "installing programs builds them, and that needs the clever toolchain: curl -fsSL https://pkg.cleverlang.org/install.sh | sh"
+    log=$dot/$dir/install.log
+    printf '  building %s@%s with %s (log: %s)\n' "$name" "$ver" "$clv" "$log"
+    ( cd "$dot/$dir" && "$clv" lock --accept && "$clv" build . --release ) > "$log" 2>&1 ||
+        { tail -20 "$log" >&2; die "install: building $name@$ver failed (the whole log: $log)"; }
+    rec=$(record "$name")
+    if [ -f "$rec" ]; then
+        { read -r _; while read -r b; do [ -n "$b" ] && rm -f "$pkgs/bin/$b"; done; } < "$rec"
+    fi
+    for b in $bins; do
+        [ -f "$dot/$dir/build/$b" ] || die "install: the build made no program $b"
+        cp "$dot/$dir/build/$b" "$pkgs/bin/.$b.new" && chmod 755 "$pkgs/bin/.$b.new" && mv -f "$pkgs/bin/.$b.new" "$pkgs/bin/$b" ||
+            die "install: cannot put $b into $pkgs/bin"
+        printf '✓ %s\n' "$pkgs/bin/$b"
+    done
+    { printf '%s %s %s\n' "$name" "$ver" "$dir"; printf '%s\n' $bins; } > "$rec"
+    path_hint
+    exit 0 ;;
+uninstall)
+    [ -n "${2:-}" ] || die 'usage: clever-pkg uninstall <name>'
+    rec=$(record "$2")
+    [ -f "$rec" ] || die "$2 is not installed (clever-pkg list)"
+    { read -r _ _ dir; while read -r b; do [ -n "$b" ] && rm -f "$pkgs/bin/$b" && printf '✓ removed %s\n' "$pkgs/bin/$b"; done; } < "$rec"
+    case $dir in pkgs/build/*) rm -rf "${dot:?}/$dir" ;; esac
+    rm -f "$rec"
+    exit 0 ;;
+list)
+    found=
+    for rec in "$pkgs"/installed/*; do
+        [ -f "$rec" ] || continue
+        found=1
+        { read -r name ver _; bins=$(tr '\n' ' '); } < "$rec"
+        printf '%s %s  %s\n' "$name" "$ver" "$bins"
+    done
+    [ -n "$found" ] || printf 'no programs installed (clever-pkg install <name>)\n'
+    exit 0 ;;
+esac
+
+run_client "$@" || exit $?

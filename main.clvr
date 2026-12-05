@@ -920,6 +920,96 @@ fun cmdOwner(fs: &mut Fs, net: &mut Net, rng: &mut Rng, clock: &mut Clock, http:
   0u8
 }
 
+// ---- install: a package's programs into ~/.clever/pkgs/bin ------------------------------------
+
+// every file below `src` copied to `dst` (directories made); "" or why not
+fun copyTree(fs: &mut Fs, src: &Bytes, dst: &Bytes): String {
+  var todo = Buf<Bytes>()          // directories still to copy, relative to src ("" = src)
+  todo.push(Bytes())
+  var done = 0u64
+  while (done < todo.len) decreases (100000u64 - done) {
+    if (done >= 10000u64) { return ("${text(src)}: too many directories") }
+    val r = todo[done].share()
+    done = done + 1u64
+    val sd = if (r.len == 0u64) { src.toBuf() } else { join(src, r) }
+    val dd = if (r.len == 0u64) { dst.toBuf() } else { join(dst, r) }
+    if (!mkdirs(fs, dd)) { return ("cannot create ${text(dd)}") }
+    val names = listDir(fs, sd)
+    for (i in 0u64 until names.len) {
+      val n = names[i].share()
+      if (!bytesEq(n, b".") && !bytesEq(n, b"..")) {
+        val sp = join(sd, n)
+        if (fs.isDir(sp) == 1u64) {
+          todo.push(if (r.len == 0u64) { n.share() } else { join(r, n) })
+        } else {
+          val body = readFile(fs, sp)
+          if (body == null) { return ("cannot read ${text(sp)}") }
+          val dp = join(dd, n)
+          if (!writeFile(fs, dp, body)) { return ("cannot write ${text(dp)}") }
+        }
+      }
+    }
+  }
+  ""
+}
+
+// Fetches a package (and what it depends on) into the store, copies it to
+// ~/.clever/pkgs/build/NAME-VERSION and writes ~/.clever/pkgs/.plan: the build directory
+// (relative to ~/.clever), the package and version, then one program name per line. The
+// launcher builds it there with the clever toolchain (this program cannot start processes)
+// and puts the programs into ~/.clever/pkgs/bin.
+fun cmdInstall(fs: &mut Fs, net: &mut Net, rng: &mut Rng, clock: &mut Clock, http: &mut Client, out: &mut Out, err: &mut Out, c: &Ctx, o: &Opts): U8 {
+  val spec = o.arg(0u64)
+  if (spec.len == 0u64) { return die(err, "usage: clever-pkg install <name>[@version]") }
+  val (name, want) = splitSpec(spec)
+  val idx = getIndex(net, rng, clock, http, c, name)
+  if (!idx.ok) { return die(err, idx.err.share()) }
+  val root = pickVersion(idx.json, want)
+  if (root.isNull()) {
+    if (want.len > 0u64) { return die(err, "${text(name)}@${text(want)} is not published") }
+    return die(err, "${text(name)} has no unyanked version")
+  }
+  val e = storeClosure(fs, net, rng, clock, http, out, c, name, root)
+  if (e.utf8.len > 0u64) { return die(err, e) }
+  val entry = storeEntry(c, js(root, "hash"))
+  val manifest = readFile(fs, join(entry, b"clever.toml"))
+  if (manifest == null) { return die(err, "the store entry has no clever.toml") }
+  val m = parseToml(manifest)
+  var bins = Buf<String>()
+  for (i in 0u64 until m.kvs.len) {
+    val kv = m.kvs[i].share()
+    if (kv.sec == "[[bin]]" && kv.key == "name") { bins.push(unquote(kv.raw) ?: "") }
+  }
+  val ver = js(root, "version")
+  if (bins.len == 0u64) {
+    return die(err, "${text(name)}@$ver has no programs ([[bin]] in its clever.toml): it is a library; use `clever-pkg add`")
+  }
+  for (i in 0u64 until bins.len) {
+    val b = bins[i].utf8
+    var good = b.len > 0u64
+    for (k in 0u64 until b.len) {
+      val ch = b[k]
+      if (!((ch >= 48u8 && ch <= 57u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || ch == 45u8 || ch == 95u8 || ch == 46u8)) { good = false }
+    }
+    if (!good || b[0u64] == 46u8) { return die(err, "a program name that is not a plain file name: ${bins[i]}") }
+  }
+  val pk = js(root, "pkg")
+  val rel = ub("pkgs/build/$pk-$ver")
+  val dir = join(c.home, rel)
+  val ce = copyTree(fs, entry, dir)
+  if (ce.utf8.len > 0u64) { return die(err, ce) }
+  var plan = rel.share()
+  plan.push(10u8)
+  plan.append(name)
+  plan.push(10u8)
+  plan.append(ver.utf8)
+  plan.push(10u8)
+  for (i in 0u64 until bins.len) { plan.append(bins[i].utf8); plan.push(10u8) }
+  if (!writeFile(fs, join(c.home, b"pkgs/.plan"), plan)) { return die(err, "cannot write ~/.clever/pkgs/.plan") }
+  say(out, "✓ ${text(name)}@$ver: sources in ~/.clever/${text(rel)}")
+  0u8
+}
+
 fun ua(): String {
   val v = version()
   "clever-pkg/$v"
@@ -928,7 +1018,7 @@ fun ua(): String {
 fun help(): String {
   val v = version()
   val d = defaultRegistry()
-  "clever-pkg $v: the CleverLang package registry client\n\n  login   [--registry URL]            GitHub device-flow login (~/.clever/credentials.toml, mode 600)\n  logout | whoami\n  publish [--dry-run]                 pack, upload, print the edge-verification receipt\n  add     <name>[@version]            pin hash + verified caps in clever.toml, put it in the store\n  fetch                               every registry dependency of clever.toml into the store\n  yank    <name>@<version> [--undo]\n  search  <query> [--pure] [--safe]\n  info    <name>\n  trust   add|remove|list <name> --repo OWNER/REPO --workflow FILE.yml\n  owner   add <name> <login>\n  pack    [-o FILE]                   write the canonical tarball\n\nRegistry: --registry URL, else \$CLEVER_REGISTRY, else $d"
+  "clever-pkg $v: the CleverLang package registry client\n\n  login   [--registry URL]            GitHub device-flow login (~/.clever/credentials.toml, mode 600)\n  logout | whoami\n  publish [--dry-run]                 pack, upload, print the edge-verification receipt\n  add     <name>[@version]            pin hash + verified caps in clever.toml, put it in the store\n  fetch                               every registry dependency of clever.toml into the store\n  install <name>[@version]            build its programs into ~/.clever/pkgs/bin (needs clever)\n  uninstall <name> | list             remove installed programs | show them\n  yank    <name>@<version> [--undo]\n  search  <query> [--pure] [--safe]\n  info    <name>\n  trust   add|remove|list <name> --repo OWNER/REPO --workflow FILE.yml\n  owner   add <name> <login>\n  pack    [-o FILE]                   write the canonical tarball\n\nRegistry: --registry URL, else \$CLEVER_REGISTRY, else $d"
 }
 
 // the extra trust anchors named by $CLEVER_PKG_CA
@@ -959,7 +1049,9 @@ fun main(io: Io): U8 {
   val cwd = envB(args, b"CLEVER_PKG_CWD")
   val home = envB(args, b"CLEVER_PKG_HOME")
   val store = envB(args, b"CLEVER_PKG_STORE")
-  if (cwd.len == 0u64 || home.len == 0u64 || store.len == 0u64) {
+  // the working directory is "" when it is the root itself (`/` with CLEVER_ROOT=/)
+  val cwdSet = args.env(b"CLEVER_PKG_CWD") != null
+  if (!cwdSet || home.len == 0u64 || store.len == 0u64) {
     return die(err, "run clever-pkg through its launcher (bin/clever-pkg or `clever pkg`): CLEVER_PKG_CWD, CLEVER_PKG_HOME and CLEVER_PKG_STORE are not set")
   }
   val ro = o.get(b"registry")
@@ -983,6 +1075,7 @@ fun main(io: Io): U8 {
   if (bytesEq(cmd, b"publish")) { return cmdPublish(fs, net, rng, clock, http, out, err, c, o) }
   if (bytesEq(cmd, b"pack")) { return cmdPack(fs, out, err, c, o) }
   if (bytesEq(cmd, b"add")) { return cmdAdd(fs, net, rng, clock, http, out, err, c, o) }
+  if (bytesEq(cmd, b"install")) { return cmdInstall(fs, net, rng, clock, http, out, err, c, o) }
   if (bytesEq(cmd, b"fetch")) { return cmdFetch(fs, net, rng, clock, http, out, err, c, o) }
   if (bytesEq(cmd, b"yank")) { return cmdYank(fs, net, rng, clock, http, out, err, c, o) }
   if (bytesEq(cmd, b"search")) { return cmdSearch(net, rng, clock, http, out, err, c, o) }

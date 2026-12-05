@@ -1,0 +1,6 @@
+[registry]
+name = "pkg"
+version = "0.1.0"
+description = "clever-pkg: the CleverLang package manager (add, fetch, install, publish, search), in CleverLang on web/https, kernel-sandboxed. Install: curl -fsSL https://pkg.cleverlang.org/install-pkg.sh | sh"
+license = "Apache-2.0 WITH LLVM-exception"
+keywords = ["package-manager", "registry", "cli"]
