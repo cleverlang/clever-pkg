@@ -1,0 +1,127 @@
+package pkg
+
+// Deflate (RFC 1951) for the canonical tarball: one final block with the fixed Huffman codes,
+// LZ77 over a 32 KiB window (hash chains on 3-byte prefixes, at most 64 links per position,
+// matches of 3..258 bytes). The gzip package (`gunzip`) reads it back; tests/run.sh checks
+// round trips against it and against the system gzip.
+
+fun nums(s: &Bytes): Buf<U64> {
+  var o = Buf<U64>()
+  var v = 0u64
+  var any = false
+  for (i in 0u64 until s.len) {
+    val c = s[i]
+    if (c >= 48u8 && c <= 57u8) { v = v * 10u64 + (c - 48u8).toU64(); any = true }
+    else if (any) { o.push(v); v = 0u64; any = false }
+  }
+  if (any) { o.push(v) }
+  o
+}
+
+// the bit writer: st[0] the pending bits, st[1] how many
+fun putBits(out: &mut Buf<U8>, st: &mut Buf<U64>, v: U64, n: U64) {
+  var acc = st[0u64] | (v << st[1u64])
+  var nb = st[1u64] + n
+  while (nb >= 8u64) decreases (nb) {
+    out.push((acc & 255u64).truncU8())
+    acc = acc >> 8
+    nb = nb - 8u64
+  }
+  st[0u64] = acc
+  st[1u64] = nb
+}
+
+fun flushBits(out: &mut Buf<U8>, st: &mut Buf<U64>) {
+  if (st[1u64] > 0u64) { out.push((st[0u64] & 255u64).truncU8()) }
+  st[0u64] = 0u64
+  st[1u64] = 0u64
+}
+
+fun reverseBits(v: U64, n: U64): U64 {
+  var r = 0u64
+  for (i in 0u64 until n) { r = (r << 1) | ((v >> i) & 1u64) }
+  r
+}
+
+// a fixed-code literal/length symbol (0..287)
+fun putSym(out: &mut Buf<U8>, st: &mut Buf<U64>, sym: U64) {
+  if (sym < 144u64) { putBits(out, st, reverseBits(0x30u64 + sym, 8u64), 8u64) }
+  else if (sym < 256u64) { putBits(out, st, reverseBits(0x190u64 + sym - 144u64, 9u64), 9u64) }
+  else if (sym < 280u64) { putBits(out, st, reverseBits(sym - 256u64, 7u64), 7u64) }
+  else { putBits(out, st, reverseBits(0xC0u64 + sym - 280u64, 8u64), 8u64) }
+}
+
+fun hash3(d: &Bytes, i: U64): U64 =
+  ((d[i].toU64() << 10) ^ (d[i + 1u64].toU64() << 5) ^ d[i + 2u64].toU64()) & 32767u64
+
+fun deflate(d: &Bytes): Bytes {
+  val lenBase = nums(b"3 4 5 6 7 8 9 10 11 13 15 17 19 23 27 31 35 43 51 59 67 83 99 115 131 163 195 227 258")
+  val lenExtra = nums(b"0 0 0 0 0 0 0 0 1 1 1 1 2 2 2 2 3 3 3 3 4 4 4 4 5 5 5 5 0")
+  val distBase = nums(b"1 2 3 4 5 7 9 13 17 25 33 49 65 97 129 193 257 385 513 769 1025 1537 2049 3073 4097 6145 8193 12289 16385 24577")
+  val distExtra = nums(b"0 0 0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13 13")
+  var out = Bytes.withCapacity(d.len / 3u64 + 64u64)
+  var st = Buf<U64>()
+  st.push(0u64)
+  st.push(0u64)
+  putBits(out, st, 1u64, 1u64)      // BFINAL
+  putBits(out, st, 1u64, 2u64)      // BTYPE 01: fixed codes
+  // head[h]: the last position + 1 with hash h; prev[i % 32768]: the one before it
+  var head = Buf<U64>()
+  head.resize(32768u64, 0u64)
+  var prev = Buf<U64>()
+  prev.resize(32768u64, 0u64)
+  var i = 0u64
+  while (i < d.len) decreases (d.len - i) {
+    var bestLen = 0u64
+    var bestDist = 0u64
+    if (i + 3u64 <= d.len) {
+      val h = hash3(d, i)
+      var cand = head[h]
+      val maxLen = if (d.len - i < 258u64) { d.len - i } else { 258u64 }
+      for (k in 0u64 until 64u64) {
+        if (cand == 0u64) { break }
+        val p = cand - 1u64
+        if (i - p > 32768u64) { break }
+        if (d[p + bestLen] == d[i + bestLen] || bestLen == 0u64) {
+          var l = 0u64
+          while (l < maxLen && d[p + l] == d[i + l]) decreases (maxLen - l) { l = l + 1u64 }
+          if (l > bestLen) { bestLen = l; bestDist = i - p }
+          if (l == maxLen) { break }
+        }
+        val nx = prev[p % 32768u64]
+        if (nx == 0u64 || nx - 1u64 >= p) { break }
+        cand = nx
+      }
+    }
+    if (bestLen >= 3u64) {
+      var li = 0u64
+      while (li + 1u64 < 29u64 && lenBase[li + 1u64] <= bestLen) decreases (29u64 - li) { li = li + 1u64 }
+      putSym(out, st, 257u64 + li)
+      putBits(out, st, bestLen - lenBase[li], lenExtra[li])
+      var di = 0u64
+      while (di + 1u64 < 30u64 && distBase[di + 1u64] <= bestDist) decreases (30u64 - di) { di = di + 1u64 }
+      putBits(out, st, reverseBits(di, 5u64), 5u64)
+      putBits(out, st, bestDist - distBase[di], distExtra[di])
+      for (j in 0u64 until bestLen) {
+        val q = i + j
+        if (q + 3u64 <= d.len) {
+          val h = hash3(d, q)
+          prev[q % 32768u64] = head[h]
+          head[h] = q + 1u64
+        }
+      }
+      i = i + bestLen
+    } else {
+      putSym(out, st, d[i].toU64())
+      if (i + 3u64 <= d.len) {
+        val h = hash3(d, i)
+        prev[i % 32768u64] = head[h]
+        head[h] = i + 1u64
+      }
+      i = i + 1u64
+    }
+  }
+  putSym(out, st, 256u64)
+  flushBits(out, st)
+  out
+}

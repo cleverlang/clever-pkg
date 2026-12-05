@@ -1,0 +1,138 @@
+package pkg
+
+// Small helpers over bytes and text.
+
+fun startsWith(a: &Bytes, p: &Bytes): Bool {
+  if (a.len < p.len) { return false }
+  for (i in 0u64 until p.len) { if (a[i] != p[i]) { return false } }
+  true
+}
+
+fun bytesEq(a: &Bytes, b: &Bytes): Bool = a.len == b.len && startsWith(a, b)
+
+fun text(b: &Bytes): String = (String.fromUtf8(b.toBuf()) ?: "?")
+
+// the first `c` at or after `from` (b.len if none)
+fun indexOf(b: &Bytes, c: U8, from: U64): U64 {
+  for (i in from until b.len) { if (b[i] == c) { return i } }
+  b.len
+}
+
+// the last `c` (b.len if none)
+fun lastIndexOf(b: &Bytes, c: U8): U64 {
+  var i = b.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    if (b[i] == c) { return i }
+  }
+  b.len
+}
+
+// the first occurrence of `p` at or after `from` (b.len if none)
+fun find(b: &Bytes, p: &Bytes, from: U64): U64 {
+  if (p.len == 0u64) { return from }
+  if (b.len < p.len) { return b.len }
+  for (i in from until b.len - p.len + 1u64) {
+    var ok = true
+    for (j in 0u64 until p.len) { if (b[i + j] != p[j]) { ok = false; break } }
+    if (ok) { return i }
+  }
+  b.len
+}
+
+fun asciiLower(b: &Bytes): Bytes {
+  var o = Bytes.withCapacity(b.len)
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    o.push(if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c })
+  }
+  o
+}
+
+fun parseDec(b: &Bytes): U64? {
+  if (b.len == 0u64 || b.len > 19u64) { return null }
+  var v = 0u64
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c < 48u8 || c > 57u8) { return null }
+    v = v * 10u64 + (c - 48u8).toU64()
+  }
+  v
+}
+
+fun hexOf(d: &Bytes): Bytes {
+  val digits = b"0123456789abcdef"
+  var out = Bytes.withCapacity(d.len * 2u64)
+  for (i in 0u64 until d.len) {
+    out.push(digits[(d[i] >> 4).toU64()])
+    out.push(digits[(d[i] & 15u8).toU64()])
+  }
+  out
+}
+
+fun unhex(s: &Bytes): Bytes {
+  var out = Bytes.withCapacity(s.len / 2u64)
+  var i = 0u64
+  while (i + 1u64 < s.len) decreases (s.len - i) {
+    out.push((hexVal(s[i]) * 16u64 + hexVal(s[i + 1u64])).truncU8())
+    i = i + 2u64
+  }
+  out
+}
+
+fun cat(a: &Bytes, b: &Bytes): Bytes {
+  var o = a.toBuf()
+  o.append(b)
+  o
+}
+
+fun join(a: &Bytes, b: &Bytes): Bytes {
+  if (a.len == 0u64) { return b.toBuf() }
+  var out = a.toBuf()
+  out.push(47u8)
+  out.append(b)
+  out
+}
+
+// percent-encoding of a query value (unreserved characters kept)
+fun urlEncode(s: &Bytes): Bytes {
+  val digits = b"0123456789ABCDEF"
+  var o = Bytes()
+  for (i in 0u64 until s.len) {
+    val c = s[i]
+    val keep = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+      c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8
+    if (keep) { o.push(c) } else {
+      o.push(37u8)
+      o.push(digits[(c >> 4).toU64()])
+      o.push(digits[(c & 15u8).toU64()])
+    }
+  }
+  o
+}
+
+fun padLeft(s: String, w: U64): String {
+  var o = ""
+  var n = s.utf8.len
+  while (n < w) decreases (w - n) { o = "$o "; n = n + 1u64 }
+  "$o$s"
+}
+
+fun padRight(s: String, w: U64): String {
+  var n = s.utf8.len
+  var o = s
+  while (n < w) decreases (w - n) { o = "$o "; n = n + 1u64 }
+  o
+}
+
+// "512 B", "3.4 KiB", "1.2 MiB"
+fun fmtBytes(n: U64): String {
+  val div = if (n < 1048576u64) { 1024u64 } else if (n < 1073741824u64) { 1048576u64 } else { 1073741824u64 }
+  val unit = if (n < 1048576u64) { "KiB" } else if (n < 1073741824u64) { "MiB" } else { "GiB" }
+  val whole = n / div
+  val tenth = (n % div) * 10u64 / div
+  if (n < 1024u64) { "$n B" } else { "${whole}.${tenth} $unit" }
+}
+
+fun own(b: &Bytes): Bytes = b.toBuf()
+fun ub(s: &String): Bytes { var o = Bytes(); o.append(s.utf8); o }

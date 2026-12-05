@@ -1,0 +1,345 @@
+package pkg
+
+// Files, canonical tarballs and the store.
+//
+// A package's files (cleverlang Clever/Pkg/Load.lean `packageFiles`, plus the registry's
+// extras): clever.toml, clever-pkg.toml, the `.clvr` / `.clv` files of its directory, README,
+// LICENSE, COPYING and NOTICE files, and the `[link] objects` its manifest lists. The
+// canonical tarball is a ustar archive of them in byte order: mode 0644, owner 0/0, empty
+// owner names, mtime 0; gzip'd with a fixed header (no mtime, OS 3). The content hash is
+// cleverlang's: SHA-256 over `path \0 size \0 bytes` for clever.toml, the sources and the
+// link objects, in byte order.
+
+import crypto.{sha256_init, sha256_update, sha256_final}
+import gzip.{gunzip, gzipSize, gzipWorkspaceSize, gzipIsError, gzipErrorCode}
+
+const TARBALL_MAX: U64 = 2097152u64       // the registry's limit: 2 MiB
+const UNPACK_MAX: U64 = 16777216u64       // 16 MiB of tar from one tarball
+
+// ---- files --------------------------------------------------------------------------------
+
+fun readFile(fs: &mut Fs, path: &Bytes): Bytes? {
+  val n = fs.size(path)
+  if (n == fsFail || fs.isDir(path) == 1u64) { return null }
+  val h = fs.open(path, 0u64)
+  if (h == 0u64) { return null }
+  var body = Bytes.zeros(n)
+  var got = 0u64
+  for (k in 0u64 until n + 1u64) {
+    if (got >= n) { break }
+    var chunk = Bytes.zeros(if (n - got > 1048576u64) { 1048576u64 } else { n - got })
+    val r = fs.read(h, chunk)
+    if (r == 0u64 || r == fsFail) { break }
+    body.sub(got, r).copyFrom(chunk.sub(0u64, r))
+    got = got + r
+  }
+  fs.close(h)
+  if (got != n) { return null }
+  body
+}
+
+// `data` as the file `path` (created or truncated): false on failure
+fun writeFile(fs: &mut Fs, path: &Bytes, body: &Bytes): Bool {
+  val h = fs.open(path, 1u64)
+  if (h == 0u64) { return false }
+  var put = 0u64
+  for (k in 0u64 until body.len + 1u64) {
+    if (put >= body.len) { break }
+    val w = fs.write(h, body.sub(put, body.len - put))
+    if (w == 0u64 || w == fsFail) { break }
+    put = put + w
+  }
+  val c = fs.close(h)
+  put == body.len && c == 0u64
+}
+
+// every directory on the way to `path` (its last component included)
+fun mkdirs(fs: &mut Fs, path: &Bytes): Bool {
+  var i = 0u64
+  while (i <= path.len) decreases (path.len + 1u64 - i) {
+    val s = indexOf(path, 47u8, i)
+    val p = path.sub(0u64, s).toBuf()
+    if (p.len > 0u64 && fs.isDir(p) != 1u64) {
+      if (fs.mkdir(p) != 0u64 && fs.isDir(p) != 1u64) { return false }
+    }
+    i = s + 1u64
+  }
+  true
+}
+
+// the names in directory `dir`, in byte order
+fun listDir(fs: &mut Fs, dir: &Bytes): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  var name = Bytes.zeros(4096u64)
+  for (k in 0u64 until 1000000u64) {
+    val n = fs.entry(dir, k, name)
+    if (n == fsFail) { break }
+    if (n <= name.len) { out.push(name.sub(0u64, n).toBuf()) }
+  }
+  out
+}
+
+fun endsWith(a: &Bytes, s: &Bytes): Bool =
+  a.len >= s.len && bytesEq(a.sub(a.len - s.len, s.len).toBuf(), s)
+
+fun isSource(p: &Bytes): Bool =
+  indexOf(p, 47u8, 0u64) == p.len && (endsWith(p, b".clvr") || endsWith(p, b".clv"))
+
+fun upperAscii(b: &Bytes): Bytes {
+  var o = Bytes.withCapacity(b.len)
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    o.push(if (c >= 97u8 && c <= 122u8) { c - 32u8 } else { c })
+  }
+  o
+}
+
+// README, LICENSE, LICENCE, COPYING, NOTICE, with .md or .txt; LICENSE-XXX
+fun isDocFile(n: &Bytes): Bool {
+  val u = upperAscii(n)
+  val dot = indexOf(u, 46u8, 0u64)
+  val stem = u.sub(0u64, dot).toBuf()
+  val ext = if (dot < u.len) { u.sub(dot, u.len - dot).toBuf() } else { Bytes() }
+  val named = bytesEq(stem, b"README") || bytesEq(stem, b"LICENSE") || bytesEq(stem, b"LICENCE") ||
+    bytesEq(stem, b"COPYING") || bytesEq(stem, b"NOTICE")
+  if (named && (ext.len == 0u64 || bytesEq(ext, b".MD") || bytesEq(ext, b".TXT"))) { return true }
+  if ((startsWith(u, b"LICENSE-") || startsWith(u, b"LICENCE-")) && dot == u.len && u.len > 8u64) {
+    for (i in 8u64 until u.len) { if (!isKeyChar(u[i]) || u[i] == 45u8 || u[i] == 95u8) { return false } }
+    return true
+  }
+  false
+}
+
+fun bytesLess(a: &Bytes, b: &Bytes): Bool {
+  val n = if (a.len < b.len) { a.len } else { b.len }
+  for (i in 0u64 until n) {
+    if (a[i] != b[i]) { return a[i] < b[i] }
+  }
+  a.len < b.len
+}
+
+fun sortBytes(xs: Buf<Bytes>): Buf<Bytes> {
+  var v = xs
+  for (i in 1u64 until v.len) {
+    var j = i
+    while (j > 0u64 && bytesLess(v[j], v[j - 1u64])) decreases (j) {
+      val t = v[j].share()
+      val u = v[j - 1u64].share()
+      v[j] = u
+      v[j - 1u64] = t
+      j = j - 1u64
+    }
+  }
+  v
+}
+
+fun containsB(xs: &Buf<Bytes>, x: &Bytes): Bool {
+  for (i in 0u64 until xs.len) { if (bytesEq(xs[i], x)) { return true } }
+  false
+}
+
+// a path inside the package: relative, no empty, `.` or `..` component
+fun safeRel(p: &Bytes): Bool {
+  if (p.len == 0u64 || p[0u64] == 47u8) { return false }
+  var i = 0u64
+  while (i <= p.len) decreases (p.len + 1u64 - i) {
+    val s = indexOf(p, 47u8, i)
+    val c = p.sub(i, s - i).toBuf()
+    if (c.len == 0u64 || bytesEq(c, b".") || bytesEq(c, b"..")) { return false }
+    i = s + 1u64
+  }
+  true
+}
+
+// one file of a package: its path in the package and its bytes
+data PFile(val path: Bytes, val body: Bytes)
+
+// ---- SHA-256, CRC-32, gzip ------------------------------------------------------------------
+
+fun sha256Hex(b: &Bytes): Bytes {
+  var ctx: Array<U8, 104> = [0; 104]
+  sha256_init(ctx)
+  sha256_update(ctx, b)
+  var d: Array<U8, 32> = [0; 32]
+  sha256_final(ctx, d)
+  var o = Bytes()
+  for (i in 0u64 until 32u64) { o.push(d[i]) }
+  hexOf(o)
+}
+
+// cleverlang's content hash of a package's files: `sha256:<hex>`
+fun contentHash(files: &Buf<PFile>, objects: &Buf<Bytes>): String {
+  var names = Buf<Bytes>()
+  for (i in 0u64 until files.len) {
+    val p = files[i].path.share()
+    if (bytesEq(p, b"clever.toml") || isSource(p) || containsB(objects, p)) { names.push(p) }
+  }
+  val sorted = sortBytes(names)
+  var buf = Bytes()
+  for (i in 0u64 until sorted.len) {
+    for (j in 0u64 until files.len) {
+      if (bytesEq(files[j].path, sorted[i])) {
+        buf.append(sorted[i])
+        buf.push(0u8)
+        val n = "${files[j].body.len}"
+        buf.append(n.utf8)
+        buf.push(0u8)
+        buf.append(files[j].body)
+        break
+      }
+    }
+  }
+  "sha256:${text(sha256Hex(buf))}"
+}
+
+fun crc32(b: &Bytes): U64 {
+  var table = Buf<U64>()
+  for (n in 0u64 until 256u64) {
+    var c = n
+    for (k in 0u64 until 8u64) {
+      c = if ((c & 1u64) != 0u64) { 0xEDB88320u64 ^ (c >> 1) } else { c >> 1 }
+    }
+    table.push(c)
+  }
+  var crc = 0xFFFFFFFFu64
+  for (i in 0u64 until b.len) {
+    crc = table[(crc ^ b[i].toU64()) & 255u64] ^ (crc >> 8)
+  }
+  crc ^ 0xFFFFFFFFu64
+}
+
+fun putLe32(o: &mut Buf<U8>, x: U64) {
+  o.push((x & 255u64).truncU8())
+  o.push(((x >> 8) & 255u64).truncU8())
+  o.push(((x >> 16) & 255u64).truncU8())
+  o.push(((x >> 24) & 255u64).truncU8())
+}
+
+// gzip (RFC 1952) with a fixed header: no name, no mtime, OS 3 (Unix); deflate.clvr's
+// compressed blocks
+fun gzipBytes(body: &Bytes): Bytes {
+  var o = Bytes()
+  o.append(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x03")
+  o.append(deflate(body))
+  putLe32(o, crc32(body))
+  putLe32(o, body.len & 0xFFFFFFFFu64)
+  o
+}
+
+data Unzip(val ok: Bool, val body: Bytes, val err: String)
+
+fun gunzipBytes(gz: &Bytes): Unzip {
+  val n = gzipSize(gz)
+  if (gzipIsError(n)) { return Unzip(false, Bytes(), "not a gzip file (error ${gzipErrorCode(n)})") }
+  if (n > UNPACK_MAX) { return Unzip(false, Bytes(), "it unpacks to more than ${fmtBytes(UNPACK_MAX)}") }
+  var out = Bytes.zeros(n)
+  var ws = Bytes.zeros(gzipWorkspaceSize())
+  val r = gunzip(out, gz, ws)
+  if (gzipIsError(r)) { return Unzip(false, Bytes(), "gzip error ${gzipErrorCode(r)}") }
+  Unzip(true, out.sub(0u64, r).toBuf(), "")
+}
+
+// ---- tar ----------------------------------------------------------------------------------
+
+fun octal(x: U64, digits: U64): Bytes {
+  var o = Bytes.zeros(digits)
+  var v = x
+  var i = digits
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    o[i] = (48u64 + (v & 7u64)).truncU8()
+    v = v >> 3
+  }
+  o
+}
+
+fun putAt(h: &mut Bytes, off: U64, s: &Bytes) {
+  for (i in 0u64 until s.len) { h[off + i] = s[i] }
+}
+
+// a ustar header for a regular file (paths over 100 bytes go into the prefix field); empty
+// when the path does not fit
+fun tarHeader(path: &Bytes, size: U64): Bytes {
+  var name = path.toBuf()
+  var prefix = Bytes()
+  if (path.len > 100u64) {
+    val i = lastIndexOf(path, 47u8)
+    if (i >= path.len) { return Bytes() }
+    prefix = path.sub(0u64, i).toBuf()
+    name = path.sub(i + 1u64, path.len - i - 1u64).toBuf()
+    if (name.len > 100u64 || prefix.len > 155u64) { return Bytes() }
+  }
+  var h = Bytes.zeros(512u64)
+  putAt(h, 0u64, name)
+  putAt(h, 100u64, b"0000644\x00")
+  putAt(h, 108u64, b"0000000\x00")
+  putAt(h, 116u64, b"0000000\x00")
+  putAt(h, 124u64, octal(size, 11u64))
+  putAt(h, 136u64, b"00000000000\x00")
+  putAt(h, 148u64, b"        ")
+  h[156u64] = 48u8
+  putAt(h, 257u64, b"ustar\x00")
+  putAt(h, 263u64, b"00")
+  putAt(h, 345u64, prefix)
+  var sum = 0u64
+  for (i in 0u64 until 512u64) { sum = sum + h[i].toU64() }
+  putAt(h, 148u64, octal(sum, 6u64))
+  h[154u64] = 0u8
+  h[155u64] = 32u8
+  h
+}
+
+// the canonical tar of `files` (already in byte order); empty if a path does not fit ustar
+fun tarFiles(files: &Buf<PFile>): Bytes {
+  var t = Bytes()
+  for (i in 0u64 until files.len) {
+    val h = tarHeader(files[i].path, files[i].body.len)
+    if (h.len == 0u64) { return Bytes() }
+    t.append(h)
+    t.append(files[i].body)
+    val pad = (512u64 - files[i].body.len % 512u64) % 512u64
+    t.append(Bytes.zeros(pad))
+  }
+  t.append(Bytes.zeros(1024u64))
+  t
+}
+
+fun cstr(b: &Bytes): Bytes {
+  val z = indexOf(b, 0u8, 0u64)
+  b.sub(0u64, z).toBuf()
+}
+
+data Untar(val ok: Bool, val files: Buf<PFile>, val err: String)
+
+// the regular files of a tar (directories skipped); anything else, or an unsafe path, fails
+fun untar(t: &Bytes): Untar {
+  var out = Buf<PFile>()
+  var off = 0u64
+  while (off + 512u64 <= t.len) decreases (t.len - off) {
+    val h = t.sub(off, 512u64).toBuf()
+    var zero = true
+    for (i in 0u64 until 512u64) { if (h[i] != 0u8) { zero = false; break } }
+    if (zero) { break }
+    val name = cstr(h.sub(0u64, 100u64).toBuf())
+    val prefix = cstr(h.sub(345u64, 155u64).toBuf())
+    val p = if (prefix.len > 0u64) { join(prefix, name) } else { name }
+    val sizeTxt = trim(cstr(h.sub(124u64, 12u64).toBuf()))
+    var size = 0u64
+    for (i in 0u64 until sizeTxt.len) {
+      val c = sizeTxt[i]
+      if (c < 48u8 || c > 55u8) { return Untar(false, out, "tar entry ${text(p)}: a bad size") }
+      size = size * 8u64 + (c - 48u8).toU64()
+    }
+    val tf = if (h[156u64] == 0u8) { 48u8 } else { h[156u64] }
+    off = off + 512u64
+    if (size > t.len - off) { return Untar(false, out, "tar entry ${text(p)} is cut off") }
+    val body = t.sub(off, size).toBuf()
+    off = off + (size + 511u64) / 512u64 * 512u64
+    if (tf != 53u8) {
+      if (tf != 48u8) { return Untar(false, out, "tar entry ${text(p)}: not a regular file") }
+      if (!safeRel(p)) { return Untar(false, out, "tar entry ${text(p)}: unsafe path") }
+      out.push(PFile(p, body))
+    }
+  }
+  Untar(true, out, "")
+}

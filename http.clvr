@@ -1,0 +1,312 @@
+package pkg
+
+// HTTP/1.1 over TLS 1.3 (the registry's tls13 package) or, for a registry on this machine
+// (`http://127.0.0.1:PORT`, `http://localhost:PORT`: `wrangler dev`), plain TCP. One request
+// per connection (`Connection: close`), the whole response read into memory (at most
+// RESP_MAX), `Content-Length` or chunked bodies.
+//
+// The server's certificate must be issued by one of the trust anchors (roots.clvr, or the
+// DER files named by $CLEVER_PKG_CA): clever-tls13 checks the issuer's signature, the
+// validity period, the host name, keyUsage and extKeyUsage. An anchor that is not the issuer
+// is answered with alert 48 (unknown_ca), and the next anchor is tried on a new connection.
+
+import tls13.{tls13_state_size, tls13_work_size, tls13_entropy_size, tls13_client_new, tls13_feed,
+  tls13_output, tls13_read, tls13_write, tls13_close, tls13_status}
+
+const RESP_MAX: U64 = 67108864u64        // 64 MiB
+const IO_CHUNK: U64 = 65536u64
+const TLS_ERR: U64 = 18446744073709551360u64   // results at or above 2^64 - 256 are errors
+const ALERT_UNKNOWN_CA: U64 = 48u64
+
+// A response: status 0 when there was none (`err` says why).
+data Resp(val status: U64, val head: Bytes, val body: Bytes, val err: String)
+
+fun respErr(why: String): Resp = Resp(0u64, Bytes(), Bytes(), why)
+
+// a parsed registry URL: scheme (tls or not), host, port, and the path prefix ("" or "/x")
+data Url(val tls: Bool, val host: Bytes, val port: U64, val base: Bytes)
+
+fun isLoopback(h: &Bytes): Bool =
+  bytesEq(h, b"127.0.0.1") || bytesEq(h, b"localhost") || bytesEq(h, b"::1") || bytesEq(h, b"[::1]")
+
+// `https://host[:port][/base]`, or `http://` for a loopback host only
+fun parseUrl(u: &Bytes): Url? {
+  var tls = true
+  var rest = Bytes()
+  if (startsWith(u, b"https://")) { rest = u.sub(8u64, u.len - 8u64).toBuf() }
+  else if (startsWith(u, b"http://")) { tls = false; rest = u.sub(7u64, u.len - 7u64).toBuf() }
+  else { return null }
+  while (rest.len > 0u64 && rest[rest.len - 1u64] == 47u8) decreases (rest.len) { rest.truncate(rest.len - 1u64) }
+  val slash = indexOf(rest, 47u8, 0u64)
+  val hostport = if (slash < rest.len) { rest.sub(0u64, slash).toBuf() } else { rest.share() }
+  val base = if (slash < rest.len) { rest.sub(slash, rest.len - slash).toBuf() } else { Bytes() }
+  var host = hostport.share()
+  var port = if (tls) { 443u64 } else { 80u64 }
+  val colon = lastIndexOf(hostport, 58u8)
+  if (colon < hostport.len && !startsWith(hostport, b"[")) {
+    host = hostport.sub(0u64, colon).toBuf()
+    port = parseDec(hostport.sub(colon + 1u64, hostport.len - colon - 1u64).toBuf()) ?: 0u64
+  }
+  if (host.len == 0u64 || port == 0u64 || port > 65535u64) { return null }
+  if (!tls && !isLoopback(host)) { return null }
+  Url(tls, host, port, base)
+}
+
+// all of `src` to connection `c`
+fun sendAll(net: &mut Net, c: U64, src: &Bytes): Bool {
+  var put = 0u64
+  for (k in 0u64 until src.len + 1u64) {
+    if (put >= src.len) { break }
+    val n = net.send(c, src.sub(put, src.len - put))
+    if (n == 0u64 || n > src.len - put) { return false }
+    put = put + n
+  }
+  put == src.len
+}
+
+// The raw response bytes of `req` sent to url's host: over plain TCP
+fun exchangePlain(net: &mut Net, url: &Url, req: &Bytes): TlsResult {
+  val c = net.connectTimeout(url.host, url.port, 15000u64)
+  if (c == 0u64) { return tlsFail("cannot connect to ${text(url.host)}:${url.port}", false) }
+  if (!sendAll(net, c, req)) { net.close(c); return tlsFail("the connection to ${text(url.host)} failed while sending", false) }
+  var got = Bytes()
+  var buf = Bytes.zeros(IO_CHUNK)
+  for (k in 0u64 until RESP_MAX / 512u64) {
+    val n = net.recvTimeout(c, buf, 60000u64)
+    if (n == 0u64) { break }
+    if (n == fsFail || n == netAgain) { net.close(c); return tlsFail("${text(url.host)} did not answer", false) }
+    got.append(buf.sub(0u64, n))
+    if (got.len > RESP_MAX) { net.close(c); return tlsFail("the response is larger than ${fmtBytes(RESP_MAX)}", false) }
+  }
+  net.close(c)
+  TlsResult(true, got, "", false)
+}
+
+// the TLS output waiting in `st`, sent: false when the connection failed
+fun drain(net: &mut Net, c: U64, st: &mut Bytes, wk: &Bytes, out: &mut Bytes): Bool {
+  for (k in 0u64 until 1048576u64) {
+    val n = tls13_output(st, wk, out)
+    if (n >= TLS_ERR) { return false }
+    if (n == 0u64) { return true }
+    if (!sendAll(net, c, out.sub(0u64, n))) { return false }
+  }
+  true
+}
+
+fun alertName(a: U64): String =
+  if (a == 40u64) { "handshake_failure" } else if (a == 42u64) { "bad_certificate" }
+  else if (a == 45u64) { "certificate_expired" } else if (a == 46u64) { "certificate_unknown" }
+  else if (a == 48u64) { "unknown_ca" } else if (a == 70u64) { "protocol_version" }
+  else if (a == 80u64) { "internal_error" } else if (a == 112u64) { "unrecognized_name" }
+  else { "alert $a" }
+
+// One TLS connection with one anchor: the response bytes, or why not (`unknownCa` when the
+// anchor did not issue the server's certificate: the caller tries the next).
+data TlsResult(val ok: Bool, val bytes: Bytes, val err: String, val unknownCa: Bool)
+
+fun tlsFail(why: String, ca: Bool): TlsResult = TlsResult(false, Bytes(), why, ca)
+
+fun exchangeTls(net: &mut Net, rng: &mut Rng, now: U64, url: &Url, anchor: &Bytes, req: &Bytes): TlsResult {
+  var st = Bytes.zeros(tls13_state_size())
+  var wk = Bytes.zeros(tls13_work_size())
+  var ks: Array<Secret<U8>, 3072> = [0; 3072]
+  var ent = Bytes.zeros(tls13_entropy_size())
+  rng.fill(ent)
+  // both groups offered, both key shares sent: X25519MLKEM768 and X25519
+  val r0 = tls13_client_new(st, wk, ks, ent, url.host, anchor, 3u64, 3u64, now)
+  if (r0 != 0u64) { return tlsFail("the TLS client refused its settings (anchor or host name)", false) }
+  val c = net.connectTimeout(url.host, url.port, 15000u64)
+  if (c == 0u64) { return tlsFail("cannot connect to ${text(url.host)}:${url.port}", false) }
+  var out = Bytes.zeros(IO_CHUNK)
+  var inb = Bytes.zeros(IO_CHUNK)
+  var app = Bytes.zeros(IO_CHUNK)
+  var got = Bytes()
+  var sent = false
+  var failed = ""
+  if (!drain(net, c, st, wk, out)) { net.close(c); return tlsFail("the connection to ${text(url.host)} failed", false) }
+  for (k in 0u64 until RESP_MAX / 64u64) {
+    val s = tls13_status(st, wk)
+    if (s >= TLS_ERR || (s & 8u64) != 0u64) {
+      val alert = (s >> 8) & 0x1FFu64
+      val a = if (alert >= 256u64) { alert - 256u64 } else { alert }
+      net.close(c)
+      val who = if (alert >= 256u64) { "the server sent" } else { "the certificate check failed:" }
+      return tlsFail("TLS with ${text(url.host)}: $who ${alertName(a)}", a == ALERT_UNKNOWN_CA)
+    }
+    if ((s & 1u64) != 0u64 && !sent) {
+      var put = 0u64
+      for (j in 0u64 until req.len + 1u64) {
+        if (put >= req.len) { break }
+        val w = tls13_write(st, wk, ks, req.sub(put, req.len - put))
+        if (w >= TLS_ERR) { failed = "TLS write failed"; break }
+        put = put + w
+        if (!drain(net, c, st, wk, out)) { failed = "the connection failed while sending"; break }
+      }
+      if (failed.len > 0u64) { net.close(c); return tlsFail(failed, false) }
+      sent = true
+    }
+    if ((s & 2u64) != 0u64) { break }       // close_notify received
+    val n = net.recvTimeout(c, inb, 60000u64)
+    if (n == 0u64) { break }
+    if (n == fsFail || n == netAgain) { net.close(c); return tlsFail("${text(url.host)} did not answer", false) }
+    var pos = 0u64
+    for (j in 0u64 until n + 2u64) {
+      if (pos >= n) { break }
+      val used = tls13_feed(st, wk, ks, inb.sub(pos, n - pos))
+      if (used >= TLS_ERR || used > n - pos) { failed = "TLS error"; break }
+      pos = pos + used
+      for (q in 0u64 until 1048576u64) {
+        val a = tls13_read(st, wk, app)
+        if (a >= TLS_ERR || a == 0u64) { break }
+        got.append(app.sub(0u64, a))
+      }
+      if (!drain(net, c, st, wk, out)) { failed = "the connection failed"; break }
+      val s2 = tls13_status(st, wk)
+      if (s2 >= TLS_ERR || (s2 & 10u64) != 0u64) { break }      // failed, or closed
+      if (used == 0u64) { break }
+    }
+    if (failed.len > 0u64 && (tls13_status(st, wk) & 8u64) == 0u64) { net.close(c); return tlsFail(failed, false) }
+    if (got.len > RESP_MAX) { net.close(c); return tlsFail("the response is larger than ${fmtBytes(RESP_MAX)}", false) }
+  }
+  tls13_close(st, wk, ks)
+  drain(net, c, st, wk, out)
+  net.close(c)
+  if (!sent) { return tlsFail("the TLS handshake with ${text(url.host)} did not finish", false) }
+  TlsResult(true, got, "", false)
+}
+
+// ---- requests ------------------------------------------------------------------------------
+
+// The context of every request: the registry, the anchors, the time, the user agent.
+data Http(val url: Url, val anchors: Buf<Bytes>, val now: U64)
+
+fun header(name: &Bytes, value: &Bytes): Bytes {
+  var b = name.toBuf()
+  b.append(b": ")
+  b.append(value)
+  b.append(b"\r\n")
+  b
+}
+
+// `method path` with extra header lines `hdrs` (each ending in CRLF) and `body`
+fun request(net: &mut Net, rng: &mut Rng, h: &Http, method: &Bytes, path: &Bytes, hdrs: &Bytes, body: &Bytes): Resp {
+  var req = method.toBuf()
+  req.push(32u8)
+  req.append(h.url.base)
+  req.append(path)
+  req.append(b" HTTP/1.1\r\n")
+  var host = h.url.host.toBuf()
+  if ((h.url.tls && h.url.port != 443u64) || (!h.url.tls && h.url.port != 80u64)) {
+    host.push(58u8)
+    val ps = "${h.url.port}"
+    host.append(ps.utf8)
+  }
+  req.append(header(b"Host", host))
+  val ua = "clever-pkg/${version()}"
+  req.append(header(b"User-Agent", ua.utf8))
+  req.append(b"Accept-Encoding: identity\r\nConnection: close\r\n")
+  if (body.len > 0u64 || bytesEq(method, b"POST") || bytesEq(method, b"PUT") || bytesEq(method, b"DELETE")) {
+    val cl = "${body.len}"
+    req.append(header(b"Content-Length", cl.utf8))
+  }
+  req.append(hdrs)
+  req.append(b"\r\n")
+  req.append(body)
+  var raw = Bytes()
+  if (!h.url.tls) {
+    val r = exchangePlain(net, h.url, req)
+    if (!r.ok) { return respErr(r.err.share()) }
+    raw = r.bytes.share()
+  } else {
+    var last = "no trust anchor"
+    var done = false
+    for (i in 0u64 until h.anchors.len) {
+      val r = exchangeTls(net, rng, h.now, h.url, h.anchors[i], req)
+      if (r.ok) { raw = r.bytes.share(); done = true; break }
+      last = r.err.share()
+      if (!r.unknownCa) { break }
+    }
+    if (!done) {
+      if (endsWithB(last.utf8, b"unknown_ca")) {
+        return respErr("$last: none of the ${h.anchors.len} trust anchors issued its certificate (set CLEVER_PKG_CA to a DER file of the issuer)")
+      }
+      return respErr(last)
+    }
+  }
+  parseResponse(raw)
+}
+
+fun endsWithB(a: &Bytes, s: &Bytes): Bool =
+  a.len >= s.len && bytesEq(a.sub(a.len - s.len, s.len).toBuf(), s)
+
+// the status, the head (status line and fields, lowercase names) and the body (de-chunked)
+fun parseResponse(raw: &Bytes): Resp {
+  val end = find(raw, b"\r\n\r\n", 0u64)
+  if (end >= raw.len) { return respErr("the server's answer was cut off (no end of the head)") }
+  val head = raw.sub(0u64, end + 2u64).toBuf()
+  if (!startsWith(head, b"HTTP/1.1 ") && !startsWith(head, b"HTTP/1.0 ")) { return respErr("not an HTTP response") }
+  if (head.len < 12u64) { return respErr("not an HTTP response") }
+  val status = parseDec(head.sub(9u64, 3u64).toBuf()) ?: 0u64
+  if (status < 100u64) { return respErr("not an HTTP status") }
+  val lower = asciiLower(head)
+  val rest = raw.sub(end + 4u64, raw.len - end - 4u64).toBuf()
+  val te = fieldValue(lower, b"transfer-encoding")
+  if (te.len > 0u64 && find(te, b"chunked", 0u64) < te.len) {
+    val d = dechunk(rest)
+    if (!d.ok) { return respErr(d.err.share()) }
+    return Resp(status, lower, d.bytes.share(), "")
+  }
+  val cl = fieldValue(lower, b"content-length")
+  if (cl.len > 0u64) {
+    val n = parseDec(cl) ?: 0u64
+    if (n > rest.len) { return respErr("the response body was cut off (${rest.len} of $n bytes)") }
+    return Resp(status, lower, rest.sub(0u64, n).toBuf(), "")
+  }
+  Resp(status, lower, rest, "")
+}
+
+// the value of field `name` (lowercase) in a lowercased head, trimmed; empty if absent
+fun fieldValue(head: &Bytes, name: &Bytes): Bytes {
+  var pat = Bytes()
+  pat.append(b"\r\n")
+  pat.append(name)
+  pat.push(58u8)
+  val at = find(head, pat, 0u64)
+  if (at >= head.len) { return Bytes() }
+  var s = at + pat.len
+  val e = find(head, b"\r\n", s)
+  while (s < e && (head[s] == 32u8 || head[s] == 9u8)) decreases (e - s) { s = s + 1u64 }
+  var t = e
+  while (t > s && (head[t - 1u64] == 32u8 || head[t - 1u64] == 9u8)) decreases (t) { t = t - 1u64 }
+  head.sub(s, t - s).toBuf()
+}
+
+fun hexVal(c: U8): U64 =
+  if (c >= 48u8 && c <= 57u8) { (c - 48u8).toU64() } else if (c >= 97u8 && c <= 102u8) { (c - 87u8).toU64() }
+  else if (c >= 65u8 && c <= 70u8) { (c - 55u8).toU64() } else { 16u64 }
+
+fun dechunk(b: &Bytes): TlsResult {
+  var out = Bytes()
+  var pos = 0u64
+  for (k in 0u64 until b.len + 1u64) {
+    val le = find(b, b"\r\n", pos)
+    if (le >= b.len) { return tlsFail("a chunked body was cut off", false) }
+    var n = 0u64
+    var digits = 0u64
+    for (i in pos until le) {
+      val v = hexVal(b[i])
+      if (v == 16u64) { break }
+      if (digits >= 15u64) { return tlsFail("a chunk is too large", false) }
+      n = n * 16u64 + v
+      digits = digits + 1u64
+    }
+    if (digits == 0u64) { return tlsFail("a bad chunk size", false) }
+    pos = le + 2u64
+    if (n == 0u64) { return TlsResult(true, out, "", false) }
+    if (n > b.len - pos) { return tlsFail("a chunked body was cut off", false) }
+    out.append(b.sub(pos, n))
+    pos = pos + n + 2u64
+    if (pos > b.len) { return tlsFail("a chunked body was cut off", false) }
+  }
+  tlsFail("a chunked body was cut off", false)
+}

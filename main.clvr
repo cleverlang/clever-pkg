@@ -1,0 +1,968 @@
+package pkg
+
+// clever-pkg: the CleverLang package registry client (pkg.cleverlang.org), in CleverLang.
+//
+//   clever-pkg login   [--registry URL] [--dev LOGIN]
+//   clever-pkg logout  | whoami
+//   clever-pkg publish [--dry-run] [--name N] [--version V]
+//   clever-pkg pack    [-o FILE]                (the canonical tarball, nothing uploaded)
+//   clever-pkg add     <name>[@version]         (pin it in clever.toml, put it in the store)
+//   clever-pkg fetch                            (every dependency of clever.toml into the store)
+//   clever-pkg yank    <name>@<version> [--undo]
+//   clever-pkg search  <query> [--pure] [--safe] [--json]
+//   clever-pkg info    <name> [--json]
+//   clever-pkg trust   add|remove <name> --repo OWNER/REPO --workflow FILE.yml [--environment ENV]
+//   clever-pkg trust   list <name>
+//   clever-pkg owner   add <name> <login>
+//
+// It runs in the kernel sandbox (@sandbox below): files only below $CLEVER_ROOT, TCP to port 443 (and 8787, `wrangler dev`),
+// no processes. The launcher (bin/clever-pkg, a sh script, or `clever pkg`)
+// sets CLEVER_ROOT to a directory above both the working directory and ~/.clever, and
+// passes those as paths below it: CLEVER_PKG_CWD, CLEVER_PKG_HOME (~/.clever) and
+// CLEVER_PKG_STORE ($CLEVER_CACHE/store, else ~/.clever/store).
+//
+// Environment: CLEVER_REGISTRY (the registry URL), CLEVER_REGISTRY_TOKEN (a token, e.g. in
+// CI), CLEVER_OIDC_TOKEN (a GitHub Actions OIDC token for trusted publishing), CLEVER_PKG_CA
+// (more trust anchors: DER files below CLEVER_ROOT, `:`-separated).
+
+import std.*
+
+@sandbox(connect = [443, 8787])
+
+fun version(): String = "0.1.0"
+fun defaultRegistry(): String = "https://pkg.cleverlang.org"
+
+// ---- arguments ------------------------------------------------------------------------------
+
+data Opts(val pos: Buf<Bytes>, val keys: Buf<Bytes>, val vals: Buf<Bytes>)
+
+fun isFlag(k: &Bytes): Bool =
+  bytesEq(k, b"dry-run") || bytesEq(k, b"undo") || bytesEq(k, b"pure") || bytesEq(k, b"safe") ||
+  bytesEq(k, b"json") || bytesEq(k, b"help")
+
+fun parseOpts(args: &Args): Opts {
+  var pos = Buf<Bytes>()
+  var keys = Buf<Bytes>()
+  var vals = Buf<Bytes>()
+  var i = 1u64
+  while (i < args.len()) decreases (args.len() - i) {
+    val a = args.bytes(i)
+    if (bytesEq(a, b"-o") && i + 1u64 < args.len()) {
+      keys.push(own(b"o")); vals.push(args.bytes(i + 1u64)); i = i + 2u64
+    } else if (startsWith(a, b"--") && a.len > 2u64) {
+      val body = a.sub(2u64, a.len - 2u64).toBuf()
+      val eq = indexOf(body, 61u8, 0u64)
+      if (eq < body.len) {
+        keys.push(body.sub(0u64, eq).toBuf()); vals.push(body.sub(eq + 1u64, body.len - eq - 1u64).toBuf()); i = i + 1u64
+      } else if (isFlag(body) || i + 1u64 >= args.len()) {
+        keys.push(body.share()); vals.push(own(b"1")); i = i + 1u64
+      } else {
+        keys.push(body.share()); vals.push(args.bytes(i + 1u64)); i = i + 2u64
+      }
+    } else { pos.push(a.share()); i = i + 1u64 }
+  }
+  Opts(pos, keys, vals)
+}
+
+fun Opts.get(&this, k: &Bytes): Bytes? {
+  var r: Bytes? = null
+  for (i in 0u64 until this.keys.len) { if (bytesEq(this.keys[i], k)) { r = this.vals[i].share() } }
+  r
+}
+
+fun Opts.flag(&this, k: &Bytes): Bool = this.get(k) != null
+
+fun Opts.arg(&this, i: U64): Bytes = if (i < this.pos.len) { this.pos[i].share() } else { Bytes() }
+
+// ---- the run's context ----------------------------------------------------------------------
+
+data Ctx(val cwd: Bytes, val home: Bytes, val store: Bytes, val reg: String, val http: Http, val envToken: Bytes,
+  val oidc: Bytes)
+
+fun envB(args: &Args, k: &Bytes): Bytes = args.env(k) ?: Bytes()
+
+// the name -o was given as on the command line (the launcher keeps it in --o-shown)
+fun envB2(o: &Opts, dflt: &Bytes): Bytes = o.get(b"o-shown") ?: dflt.toBuf()
+
+fun say(out: &mut Out, s: String) { out.println(ub(s)) }
+
+fun die(err: &mut Out, s: String): U8 {
+  val line = "error: $s"
+  err.println(line.utf8)
+  1u8
+}
+
+// ---- JSON -------------------------------------------------------------------------------------
+
+// the JSON value of `b`, null JSON when it is not JSON
+fun jparse(b: &Bytes): JsonValue {
+  val r = parseJsonBytes(b)
+  when (r) {
+    is Ok -> r.value.share()
+    is Err -> jsonNull()
+  }
+}
+
+fun prefix(s: &String, n: U64): String {
+  val b = ub(s)
+  text(b.sub(0u64, if (b.len > n) { n } else { b.len }).toBuf())
+}
+
+fun js(v: &JsonValue, k: String): String {
+  val x = v.get(k) ?: jsonNull()
+  x.asStr() ?: ""
+}
+
+fun jn(v: &JsonValue, k: String): String {
+  val x = v.get(k) ?: jsonNull()
+  val f = x.asF64()
+  if (f == null) { return ("0") }
+  f.toStr()
+}
+
+fun jb(v: &JsonValue, k: String): Bool {
+  val x = v.get(k) ?: jsonNull()
+  x.asBool() ?: false
+}
+
+// the strings of array `k`
+fun jstrs(v: &JsonValue, k: String): Buf<String> {
+  var o = Buf<String>()
+  val a = v.get(k) ?: jsonNull()
+  for (i in 0u64 until a.size()) {
+    val e = a.at(i) ?: jsonNull()
+    o.push(e.asStr() ?: "")
+  }
+  o
+}
+
+fun joinStrs(xs: &Buf<String>, sep: String, q: Bool): String {
+  var o = ""
+  for (i in 0u64 until xs.len) {
+    val s = if (q) { quote(xs[i]) } else { xs[i].share() }
+    o = if (i == 0u64) { s } else { "$o$sep$s" }
+  }
+  o
+}
+
+fun jsonBody(v: &JsonValue): Bytes {
+  val s = v.stringify()
+  ub(s)
+}
+
+// the error of a refused request: "STATUS message"
+fun why(r: &Resp): String {
+  if (r.status == 0u64) { return r.err.share() }
+  val j = jparse(r.body)
+  var msg = text(r.body.sub(0u64, if (r.body.len > 300u64) { 300u64 } else { r.body.len }).toBuf())
+  if (!j.isNull()) { msg = js(j, "error") }
+  "${r.status} $msg"
+}
+
+fun ok(r: &Resp): Bool = r.status >= 200u64 && r.status < 300u64
+
+// ---- registry requests -------------------------------------------------------------------------
+
+fun api(net: &mut Net, rng: &mut Rng, c: &Ctx, method: &Bytes, path: &Bytes, token: &Bytes, body: &Bytes,
+  ctype: &Bytes, extra: &Bytes): Resp {
+  var hdrs = Bytes()
+  if (token.len > 0u64) { hdrs.append(header(b"Authorization", cat(b"Bearer ", token))) }
+  if (body.len > 0u64) { hdrs.append(header(b"Content-Type", ctype)) }
+  hdrs.append(extra)
+  request(net, rng, c.http, method, path, hdrs, body)
+}
+
+fun get(net: &mut Net, rng: &mut Rng, c: &Ctx, path: &Bytes): Resp =
+  api(net, rng, c, b"GET", path, b"", b"", b"", b"")
+
+fun postJson(net: &mut Net, rng: &mut Rng, c: &Ctx, path: &Bytes, token: &Bytes, body: &JsonValue): Resp =
+  api(net, rng, c, b"POST", path, token, jsonBody(body), b"application/json", b"")
+
+// ---- credentials: ~/.clever/credentials.toml ----------------------------------------------------
+
+data Cred(val url: String, val token: String, val login: String, val expires: String)
+
+fun credPath(c: &Ctx): Bytes = join(c.home, b"credentials.toml")
+
+fun readCreds(fs: &mut Fs, c: &Ctx): Buf<Cred> {
+  var out = Buf<Cred>()
+  val src = readFile(fs, credPath(c))
+  if (src == null) { return out }
+  val t = parseToml(src)
+  var n = 0u64
+  for (i in 0u64 until t.sections.len) { if (t.sections[i] == "[[registry]]") { n = n + 1u64 } }
+  for (k in 0u64 until n) {
+    var url = ""
+    var token = ""
+    var login = ""
+    var exp = ""
+    for (i in 0u64 until t.kvs.len) {
+      val kv = t.kvs[i].share()
+      if (kv.sec == "[[registry]]" && kv.idx == k) {
+        val v = unquote(kv.raw) ?: ""
+        if (kv.key == "url") { url = v } else if (kv.key == "token") { token = v }
+        else if (kv.key == "login") { login = v } else if (kv.key == "expires_at") { exp = v }
+      }
+    }
+    out.push(Cred(url, token, login, exp))
+  }
+  out
+}
+
+fun writeCreds(fs: &mut Fs, c: &Ctx, list: &Buf<Cred>): Bool {
+  var b = "# clever-pkg credentials: registry tokens (never commit this file)\n"
+  for (i in 0u64 until list.len) {
+    val r = list[i].share()
+    b = "$b\n[[registry]]\nurl = ${quote(r.url)}\ntoken = ${quote(r.token)}\nlogin = ${quote(r.login)}\n"
+    if (r.expires.utf8.len > 0u64) { b = "${b}expires_at = ${quote(r.expires)}\n" }
+  }
+  mkdirs(fs, c.home)
+  // overwritten in place: the launcher made the file with mode 600, and truncating keeps it
+  writeFile(fs, credPath(c), ub(b))
+}
+
+fun credFor(fs: &mut Fs, c: &Ctx): Cred? {
+  val list = readCreds(fs, c)
+  for (i in 0u64 until list.len) { if (list[i].url == c.reg) { return list[i].share() } }
+  null
+}
+
+fun tokenFor(fs: &mut Fs, c: &Ctx): Bytes {
+  if (c.envToken.len > 0u64) { return c.envToken.share() }
+  val cr = credFor(fs, c)
+  if (cr == null) { return Bytes() }
+  ub(cr.token)
+}
+
+// ---- login, logout, whoami ---------------------------------------------------------------------
+
+// waits `ms` milliseconds (a poller with nothing to watch)
+fun sleepMs(net: &mut Net, ms: U64) {
+  val p = net.poller()
+  var ev = Bytes.zeros(16u64)
+  if (p != 0u64) { net.wait(p, ev, ms); net.close(p) }
+}
+
+fun saveLogin(fs: &mut Fs, out: &mut Out, err: &mut Out, c: &Ctx, res: &JsonValue): U8 {
+  val token = js(res, "token")
+  val login = js(res, "login")
+  if (token.utf8.len == 0u64) { return die(err, "the registry sent no token") }
+  val old = readCreds(fs, c)
+  var list = Buf<Cred>()
+  for (i in 0u64 until old.len) { if (old[i].url != c.reg) { list.push(old[i].share()) } }
+  list.push(Cred(c.reg.share(), token, login.share(), js(res, "expires_at")))
+  if (!writeCreds(fs, c, list)) { return die(err, "cannot write ~/.clever/credentials.toml") }
+  say(out, "✓ logged in to ${c.reg} as @$login (token in ~/.clever/credentials.toml, mode 600)")
+  0u8
+}
+
+fun cmdLogin(fs: &mut Fs, net: &mut Net, rng: &mut Rng, out: &mut Out, err: &mut Out, c: &Ctx, o: &Opts): U8 {
+  val dev = o.get(b"dev")
+  if (dev != null) {
+    val r = postJson(net, rng, c, b"/v1/auth/dev-login", b"", jsonObject().with("login", jsonStr(text(dev))))
+    if (!ok(r)) { return die(err, "dev login refused (${why(r)})") }
+    val j = jparse(r.body)
+    return saveLogin(fs, out, err, c, j)
+  }
+  val d = postJson(net, rng, c, b"/v1/auth/device", b"", jsonObject())
+  if (!ok(d)) { return die(err, "device flow failed: ${why(d)}") }
+  val dj = jparse(d.body)
+  val code = js(dj, "device_code")
+  val iv1 = js(dj, "user_code")
+  val iv2 = js(dj, "verification_uri")
+  say(out, "! Open ${iv2} and enter the code ${iv1}")
+  var wait = parseDec(ub(jn(dj, "interval"))) ?: 5u64
+  val expires = parseDec(ub(jn(dj, "expires_in"))) ?: 900u64
+  var waited = 0u64
+  for (k in 0u64 until 10000u64) {
+    if (waited > expires) { return die(err, "the device code expired; run `clever-pkg login` again") }
+    sleepMs(net, wait * 1000u64)
+    waited = waited + wait
+    val p = postJson(net, rng, c, b"/v1/auth/poll", b"", jsonObject().with("device_code", jsonStr(code.share())))
+    if (!ok(p)) { return die(err, "login failed: ${why(p)}") }
+    val pj = jparse(p.body)
+    if (js(pj, "status") == "pending") {
+      val iv = parseDec(ub(jn(pj, "interval"))) ?: 0u64
+      if (iv > 0u64) { wait = iv }
+    } else {
+      return saveLogin(fs, out, err, c, pj)
+    }
+  }
+  die(err, "the device code expired; run `clever-pkg login` again")
+}
+
+fun cmdLogout(fs: &mut Fs, out: &mut Out, err: &mut Out, c: &Ctx): U8 {
+  val old = readCreds(fs, c)
+  var list = Buf<Cred>()
+  for (i in 0u64 until old.len) { if (old[i].url != c.reg) { list.push(old[i].share()) } }
+  if (!writeCreds(fs, c, list)) { return die(err, "cannot write ~/.clever/credentials.toml") }
+  say(out, "logged out of ${c.reg}")
+  0u8
+}
+
+fun cmdWhoami(fs: &mut Fs, net: &mut Net, rng: &mut Rng, out: &mut Out, err: &mut Out, c: &Ctx): U8 {
+  val r = api(net, rng, c, b"GET", b"/v1/whoami", tokenFor(fs, c), b"", b"", b"")
+  if (!ok(r)) { return die(err, "not logged in to ${c.reg}: run `clever-pkg login`") }
+  val j = jparse(r.body)
+  val admin = if (jb(j, "admin")) { ", admin" } else { "" }
+  val iv3 = js(j, "kind")
+  val iv4 = js(j, "login")
+  say(out, "@${iv4} (${iv3}$admin) on ${c.reg}")
+  0u8
+}
+
+// ---- packing ------------------------------------------------------------------------------------
+
+data Built(val ok: Bool, val err: String, val name: String, val files: Buf<PFile>, val tgz: Bytes, val sha: Bytes,
+  val hash: String, val metaName: String, val metaVersion: String)
+
+fun builtErr(e: String): Built = Built(false, e, "", Buf<PFile>(), Bytes(), Bytes(), "", "", "")
+
+fun buildPackage(fs: &mut Fs, dir: &Bytes): Built {
+  val src = readFile(fs, join(dir, b"clever.toml"))
+  if (src == null) { return builtErr("no clever.toml in the current directory") }
+  val m = parseToml(src)
+  if (m.err.utf8.len > 0u64) { return builtErr("clever.toml: ${m.err}") }
+  if (m.has("workspace")) { return builtErr("this is a workspace manifest: run publish in each member package directory") }
+  val name = m.str("package", "name") ?: ""
+  if (name.utf8.len == 0u64) { return builtErr("clever.toml has no [package] name") }
+  for (i in 0u64 until m.kvs.len) {
+    val kv = m.kvs[i].share()
+    if (kv.sec == "deps" && kv.key != "std") {
+      val hasPath = inlineField(kv.raw, b"path") != null
+      val hasGit = inlineField(kv.raw, b"git") != null
+      if (hasPath || hasGit) {
+        val what = if (hasPath) { "path" } else { "git" }
+        return builtErr("dependency `${kv.key}` uses a $what source: published packages depend on registry packages by hash (`clever-pkg add`)")
+      }
+    }
+  }
+  var objects = Buf<Bytes>()
+  val objRaw = m.raw("link", "objects")
+  if (objRaw != null) {
+    val os = strArray(objRaw)
+    for (i in 0u64 until os.len) { objects.push(ub(os[i])) }
+  }
+  var names = Buf<Bytes>()
+  val entries = listDir(fs, dir)
+  for (i in 0u64 until entries.len) {
+    val n = entries[i].share()
+    val p = join(dir, n)
+    if (fs.isDir(p) != 1u64 && (bytesEq(n, b"clever.toml") || bytesEq(n, b"clever-pkg.toml") || isSource(n) || isDocFile(n))) { names.push(n) }
+  }
+  for (i in 0u64 until objects.len) {
+    val o = objects[i].share()
+    if (!safeRel(o)) { return builtErr("[link] object ${text(o)} must be a path inside the package") }
+    if (readFile(fs, join(dir, o)) == null) { return builtErr("[link] object ${text(o)} does not exist") }
+    if (!containsB(names, o)) { names.push(o) }
+  }
+  val sorted = sortBytes(names)
+  var files = Buf<PFile>()
+  var anySource = false
+  for (i in 0u64 until sorted.len) {
+    val body = readFile(fs, join(dir, sorted[i]))
+    if (body == null) { return builtErr("cannot read ${text(sorted[i])}") }
+    if (isSource(sorted[i])) { anySource = true }
+    files.push(PFile(sorted[i].share(), body))
+  }
+  if (!anySource) { return builtErr("no .clvr files next to clever.toml") }
+  val tar = tarFiles(files)
+  if (tar.len == 0u64) { return builtErr("a path is too long for a ustar archive") }
+  val tgz = gzipBytes(tar)
+  val sha = sha256Hex(tgz)
+  val hash = contentHash(files, objects)
+  var metaName = ""
+  var metaVersion = ""
+  val metaSrc = readFile(fs, join(dir, b"clever-pkg.toml"))
+  if (metaSrc != null) {
+    val mt = parseToml(metaSrc)
+    if (mt.err.utf8.len > 0u64) { return builtErr("clever-pkg.toml: ${mt.err}") }
+    metaName = mt.str("registry", "name") ?: ""
+    metaVersion = mt.str("registry", "version") ?: ""
+  }
+  Built(true, "", name, files, tgz, sha, hash, metaName, metaVersion)
+}
+
+// --dir: the launcher passes it as a path below CLEVER_ROOT, as it does -o
+fun pkgDir(c: &Ctx, o: &Opts): Bytes {
+  val d = o.get(b"dir")
+  if (d == null) { return c.cwd.share() }
+  d
+}
+
+fun cmdPack(fs: &mut Fs, out: &mut Out, err: &mut Out, c: &Ctx, o: &Opts): U8 {
+  val b = buildPackage(fs, pkgDir(c, o))
+  if (!b.ok) { return die(err, b.err.share()) }
+  val dflt = ub("${b.name}.tar.gz")
+  val given = o.get(b"o")
+  val shown = o.get(b"o") ?: dflt.share()
+  // -o is a path below CLEVER_ROOT (the launcher resolves it); the default is in the working directory
+  val file = if (given != null) { given } else { join(c.cwd, dflt) }
+  if (!safeRel(file)) { return die(err, "cannot write ${text(shown)} (outside the sandbox)") }
+  if (!writeFile(fs, file, b.tgz)) { return die(err, "cannot write ${text(shown)}") }
+  val shownName = envB2(o, shown)
+  say(out, "${text(shownName)}: ${b.tgz.len} bytes, sha256 ${text(b.sha)}, content ${b.hash}")
+  0u8
+}
+
+fun cmdPublish(fs: &mut Fs, net: &mut Net, rng: &mut Rng, out: &mut Out, err: &mut Out, c: &Ctx, o: &Opts): U8 {
+  val b = buildPackage(fs, pkgDir(c, o))
+  if (!b.ok) { return die(err, b.err.share()) }
+  val ov = o.get(b"version")
+  val on = o.get(b"name")
+  val version = if (ov != null) { text(ov) } else { b.metaVersion.share() }
+  var name = if (on != null) { text(on) } else { b.metaName.share() }
+  if (name.utf8.len == 0u64) {
+    val cr = credFor(fs, c)
+    if (cr == null) { return die(err, "no registry name: set [registry] name = \"@login/pkg\" in clever-pkg.toml, or log in first") }
+    name = "@${cr.login}/${b.name}"
+  }
+  if (version.utf8.len == 0u64) { return die(err, "no version: set [registry] version = \"0.1.0\" in clever-pkg.toml, or pass --version") }
+  say(out, "$name@$version  (import ${b.name})")
+  for (i in 0u64 until b.files.len) {
+    val iv5 = padLeft("${b.files[i].body.len}", 8u64)
+    say(out, "  ${iv5}  ${text(b.files[i].path)}")
+  }
+  say(out, "  tarball ${b.tgz.len} bytes, sha256 ${text(b.sha)}")
+  say(out, "  content ${b.hash}")
+  if (b.tgz.len > TARBALL_MAX) { return die(err, "tarball is ${b.tgz.len} bytes; the registry limit is $TARBALL_MAX (2 MiB)") }
+  if (o.flag(b"dry-run")) { say(out, "dry run: nothing uploaded to ${c.reg}"); return 0u8 }
+  var token = tokenFor(fs, c)
+  if (token.len == 0u64 && c.oidc.len > 0u64) {
+    val x = postJson(net, rng, c, b"/v1/auth/oidc", b"", jsonObject().with("token", jsonStr(text(c.oidc))))
+    if (!ok(x)) { return die(err, "trusted publishing refused (${why(x)})") }
+    val xj = jparse(x.body)
+    token = ub(js(xj, "token"))
+    val iv6 = js(xj, "expires_at")
+    val iv7 = joinStrs(jstrs(xj, "packages"), ", ", false)
+    val iv8 = js(xj, "login")
+    say(out, "✓ trusted publishing: ${iv8} may publish ${iv7} until ${iv6}")
+  }
+  if (token.len == 0u64) { return die(err, "not logged in to ${c.reg}: run `clever-pkg login`") }
+  var extra = Bytes()
+  extra.append(header(b"X-Clever-Sha256", b.sha))
+  extra.append(header(b"X-Clever-Name", ub(name)))
+  extra.append(header(b"X-Clever-Version", ub(version)))
+  val r = api(net, rng, c, b"POST", b"/v1/publish", token, b.tgz, b"application/gzip", extra)
+  if (!ok(r)) {
+    val line = "✗ publish refused: ${why(r)}"
+    err.println(line.utf8)
+    val j = jparse(r.body)
+    if (!j.isNull()) {
+      val co = js(j, "compiler_output")
+      if (co.utf8.len > 0u64) {
+        val cb = ub(co)
+        var pos = 0u64
+        while (pos < cb.len) decreases (cb.len - pos) {
+          val nl = indexOf(cb, 10u8, pos)
+          val l = cat(b"    ", cb.sub(pos, nl - pos).toBuf())
+          err.println(l)
+          pos = nl + 1u64
+        }
+      }
+    }
+    return 1u8
+  }
+  val x = jparse(r.body)
+  val iv9 = js(x, "version")
+  val iv10 = js(x, "name")
+  say(out, "✓ published ${iv10}@${iv9}")
+  say(out, "edge verification receipt")
+  val edge = x.get("edge") ?: jsonNull()
+  val wsha = js(edge, "wasm_sha256")
+  val wshort = prefix(wsha, 16u64)
+  val iv11 = jn(edge, "ms")
+  say(out, "  compiler   cleverc.wasm sha256 $wshort…  ${iv11} ms in the Worker")
+  val iv12 = js(edge, "output")
+  say(out, "  result     ${iv12}")
+  val caps = jstrs(x, "caps")
+  val pure = if (caps.len == 0u64) { "  (pure)" } else { "" }
+  val iv13 = joinStrs(caps, ", ", true)
+  say(out, "  caps       [${iv13}]$pure")
+  val iv14 = jn(x, "unsafe")
+  say(out, "  unsafe     ${iv14}")
+  val iv15 = jn(x, "extern")
+  say(out, "  extern     ${iv15}")
+  val iv16 = jn(x, "laws")
+  say(out, "  laws       ${iv16}")
+  val iv17 = js(x, "sha256")
+  say(out, "  sha256     ${iv17}")
+  val iv18 = js(x, "hash")
+  say(out, "  content    ${iv18}")
+  val iv19 = js(x, "tarball")
+  say(out, "  tarball    ${iv19}")
+  val iv20 = js(x, "page")
+  say(out, "  page       ${iv20}")
+  0u8
+}
+
+// ---- versions ------------------------------------------------------------------------------------
+
+// `name[@version]` (a scoped name starts with `@`)
+fun splitSpec(s: &Bytes): (Bytes, Bytes) {
+  val at = lastIndexOf(s, 64u8)
+  if (at > 0u64 && at < s.len) { return (s.sub(0u64, at).toBuf(), s.sub(at + 1u64, s.len - at - 1u64).toBuf()) }
+  (s.toBuf(), Bytes())
+}
+
+// major, minor, patch (null: not x.y.z) and whether there is a pre-release part
+data Semver(val a: U64, val b: U64, val c: U64, val pre: Bytes)
+
+fun semver(v: &Bytes): Semver? {
+  val dash = indexOf(v, 45u8, 0u64)
+  val core = v.sub(0u64, dash).toBuf()
+  val pre = if (dash < v.len) { v.sub(dash + 1u64, v.len - dash - 1u64).toBuf() } else { Bytes() }
+  val d1 = indexOf(core, 46u8, 0u64)
+  val d2 = indexOf(core, 46u8, d1 + 1u64)
+  if (d1 >= core.len || d2 >= core.len) { return null }
+  val a = parseDec(core.sub(0u64, d1).toBuf())
+  val b = parseDec(core.sub(d1 + 1u64, d2 - d1 - 1u64).toBuf())
+  val c = parseDec(core.sub(d2 + 1u64, core.len - d2 - 1u64).toBuf())
+  if (a == null || b == null || c == null) { return null }
+  Semver(a, b, c, pre)
+}
+
+// is version x newer than y
+fun newer(x: &Bytes, y: &Bytes): Bool {
+  val p = semver(x)
+  val q = semver(y)
+  if (p == null || q == null) { return false }
+  if (p.a != q.a) { return p.a > q.a }
+  if (p.b != q.b) { return p.b > q.b }
+  if (p.c != q.c) { return p.c > q.c }
+  if (bytesEq(p.pre, q.pre)) { return false }
+  if (p.pre.len == 0u64) { return true }
+  if (q.pre.len == 0u64) { return false }
+  bytesLess(q.pre, p.pre)
+}
+
+// the index of a package: its JSON, or why not
+data Index(val ok: Bool, val json: JsonValue, val err: String)
+
+fun getIndex(net: &mut Net, rng: &mut Rng, c: &Ctx, name: &Bytes): Index {
+  var p = own(b"/index/")
+  p.append(name)
+  p.append(b".json")
+  val r = get(net, rng, c, p)
+  if (r.status == 404u64) { return Index(false, jsonNull(), "no package ${text(name)} on ${c.reg}") }
+  if (!ok(r)) { return Index(false, jsonNull(), "index of ${text(name)}: ${why(r)}") }
+  val j = jparse(r.body)
+  if (j.isNull()) { return Index(false, jsonNull(), "index of ${text(name)}: not JSON") }
+  Index(true, j, "")
+}
+
+// a version of an index: the one named, else the newest release that is not yanked (else
+// the newest pre-release)
+fun pickVersion(idx: &JsonValue, want: &Bytes): JsonValue {
+  val vs = idx.get("versions") ?: jsonNull()
+  var best = jsonNull()
+  var bestRel = false
+  var bestVer = Bytes()
+  for (i in 0u64 until vs.size()) {
+    val v = vs.at(i) ?: jsonNull()
+    val ver = ub(js(v, "version"))
+    if (want.len > 0u64) {
+      if (bytesEq(ver, want)) { return v }
+    } else if (!jb(v, "yanked")) {
+      val sv = semver(ver)
+      if (sv != null) {
+        val rel = sv.pre.len == 0u64
+        if (bestVer.len == 0u64 || (rel && !bestRel) || (rel == bestRel && newer(ver, bestVer))) {
+          best = v
+          bestRel = rel
+          bestVer = ver.share()
+        }
+      }
+    }
+  }
+  best
+}
+
+// ---- the store ----------------------------------------------------------------------------------
+
+fun storeEntry(c: &Ctx, hash: &String): Bytes {
+  val h = hash.utf8
+  val hex = if (startsWith(h, b"sha256:")) { h.sub(7u64, h.len - 7u64).toBuf() } else { h.toBuf() }
+  join(c.store, cat(b"sha256-", hex))
+}
+
+fun inStore(fs: &mut Fs, c: &Ctx, hash: &String): Bool =
+  fs.size(join(storeEntry(c, hash), b"clever.toml")) != fsFail
+
+// One package version downloaded, both hashes checked, and written into the store
+// (clever.toml last: cleverlang takes an entry with a manifest as complete). "" or why not.
+fun storeVersion(fs: &mut Fs, net: &mut Net, rng: &mut Rng, c: &Ctx, label: &String, v: &JsonValue): String {
+  val hash = js(v, "hash")
+  if (inStore(fs, c, hash)) { return ("") }
+  val tarball = ub(js(v, "tarball"))
+  // the tarball's path on the registry (its URL is absolute)
+  val schemeEnd = find(tarball, b"://", 0u64)
+  val pathAt = if (schemeEnd < tarball.len) { indexOf(tarball, 47u8, schemeEnd + 3u64) } else { 0u64 }
+  if (pathAt >= tarball.len) { return ("$label: a bad tarball URL") }
+  val path = tarball.sub(pathAt, tarball.len - pathAt).toBuf()
+  val r = get(net, rng, c, path)
+  if (!ok(r)) { return ("download ${text(tarball)}: ${why(r)}") }
+  val got = sha256Hex(r.body)
+  val want = js(v, "sha256")
+  if (!bytesEq(got, want.utf8)) { return ("$label: tarball sha256 ${text(got)} does not match the index ($want)") }
+  val un = gunzipBytes(r.body)
+  if (!un.ok) { return ("$label: ${un.err}") }
+  val t = untar(un.body)
+  if (!t.ok) { return ("$label: ${t.err}") }
+  var manifest = Bytes()
+  var found = false
+  for (i in 0u64 until t.files.len) {
+    if (bytesEq(t.files[i].path, b"clever.toml")) { manifest = t.files[i].body.share(); found = true }
+  }
+  if (!found) { return ("$label: no clever.toml in the tarball") }
+  val m = parseToml(manifest)
+  var objects = Buf<Bytes>()
+  val objRaw = m.raw("link", "objects")
+  if (objRaw != null) {
+    val os = strArray(objRaw)
+    for (i in 0u64 until os.len) { objects.push(ub(os[i])) }
+  }
+  val h = contentHash(t.files, objects)
+  if (h != hash) { return ("$label: content hash $h does not match the index ($hash)") }
+  val dir = storeEntry(c, hash)
+  if (!mkdirs(fs, dir)) { return ("cannot create the store entry ${text(dir)}") }
+  // the files cleverlang's store keeps: the sources, the link objects, then clever.toml
+  for (i in 0u64 until t.files.len) {
+    val f = t.files[i].share()
+    if (isSource(f.path) || containsB(objects, f.path)) {
+      val p = join(dir, f.path)
+      val slash = lastIndexOf(p, 47u8)
+      if (slash < p.len) { mkdirs(fs, p.sub(0u64, slash).toBuf()) }
+      if (!writeFile(fs, p, f.body)) { return ("cannot write ${text(p)}") }
+    }
+  }
+  if (!writeFile(fs, join(dir, b"clever.toml"), manifest)) { return ("cannot write the store entry's clever.toml") }
+  ""
+}
+
+// a package version and everything it depends on, by content hash, into the store: the
+// lines printed; "" or why not
+fun storeClosure(fs: &mut Fs, net: &mut Net, rng: &mut Rng, out: &mut Out, c: &Ctx, name: &Bytes, root: &JsonValue): String {
+  var names = Buf<Bytes>()
+  var vers = Buf<JsonValue>()
+  var hashes = Buf<String>()
+  names.push(name.toBuf())
+  vers.push(root.share())
+  hashes.push(js(root, "hash"))
+  var i = 0u64
+  while (i < vers.len) decreases (1000000u64 - i) {
+    if (i > 10000u64) { break }
+    val deps = vers[i].get("deps") ?: jsonNull()
+    if (!deps.isNull()) {
+      for (k in 0u64 until deps.size()) {
+        val d = deps.at(k) ?: jsonNull()
+        val dh = js(d, "hash")
+        var seen = false
+        for (q in 0u64 until hashes.len) { if (hashes[q] == dh) { seen = true } }
+        if (!seen) {
+          val dn = ub(js(d, "name"))
+          val idx = getIndex(net, rng, c, dn)
+          if (!idx.ok) { return idx.err.share() }
+          var hit = jsonNull()
+          var found = false
+          val vs = idx.json.get("versions") ?: jsonArray()
+          for (q in 0u64 until vs.size()) {
+            val v = vs.at(q) ?: jsonNull()
+            if (js(v, "hash") == dh) { hit = v; found = true }
+          }
+          if (!found) { return ("dependency ${text(dn)} with hash $dh is not in its index") }
+          names.push(dn)
+          vers.push(hit)
+          hashes.push(dh)
+        }
+      }
+    }
+    i = i + 1u64
+  }
+  // two packages imported under one name cannot be built together
+  for (a in 0u64 until vers.len) {
+    for (b in a + 1u64 until vers.len) {
+      val iv21 = js(vers[a], "pkg")
+      if (js(vers[a], "pkg") == js(vers[b], "pkg")) { return ("two packages in the closure are both named `${iv21}`") }
+    }
+  }
+  for (k in 0u64 until vers.len) {
+    val v = vers[k].share()
+    val iv22 = js(v, "version")
+    val label = "${text(names[k])}@${iv22}"
+    val had = inStore(fs, c, js(v, "hash"))
+    val e = storeVersion(fs, net, rng, c, label, v)
+    if (e.utf8.len > 0u64) { return e }
+    val sha = js(v, "sha256")
+    val h = js(v, "hash")
+    val shaShort = prefix(sha, 12u64)
+    val hShort = prefix(h, 19u64)
+    val where = if (had) { "already in the store" } else { "stored" }
+    val iv23 = joinStrs(jstrs(v, "caps"), ", ", false)
+    say(out, "✓ $label  sha256 $shaShort…  $hShort…  caps [${iv23}]  $where")
+  }
+  ""
+}
+
+fun cmdAdd(fs: &mut Fs, net: &mut Net, rng: &mut Rng, out: &mut Out, err: &mut Out, c: &Ctx, o: &Opts): U8 {
+  val spec = o.arg(0u64)
+  if (spec.len == 0u64) { return die(err, "usage: clever-pkg add <name>[@version]") }
+  val dir = pkgDir(c, o)
+  val tomlPath = join(dir, b"clever.toml")
+  val src = readFile(fs, tomlPath)
+  if (src == null) { return die(err, "no clever.toml in the current directory") }
+  val (name, want) = splitSpec(spec)
+  val idx = getIndex(net, rng, c, name)
+  if (!idx.ok) { return die(err, idx.err.share()) }
+  val root = pickVersion(idx.json, want)
+  if (root.isNull()) {
+    if (want.len > 0u64) { return die(err, "${text(name)}@${text(want)} is not published") }
+    return die(err, "${text(name)} has no unyanked version")
+  }
+  if (want.len > 0u64 && jb(root, "yanked")) { say(out, "! ${text(name)}@${text(want)} is yanked") }
+  val e = storeClosure(fs, net, rng, out, c, name, root)
+  if (e.utf8.len > 0u64) { return die(err, e) }
+  val key = tomlKey(js(root, "pkg"))
+  val caps = joinStrs(jstrs(root, "caps"), ", ", true)
+  val iv24 = js(root, "tarball")
+  val iv25 = js(root, "version")
+  val iv26 = quote(js(root, "hash"))
+  val line = "$key = { hash = ${iv26}, caps = [$caps] }  # ${text(name)}@${iv25} ${iv24}"
+  val edited = setDep(src, js(root, "pkg"), line)
+  if (!writeFile(fs, tomlPath, edited)) { return die(err, "cannot write clever.toml") }
+  say(out, "✓ clever.toml [deps]: $line")
+  val iv27 = js(root, "version")
+  say(out, "✓ ${text(name)}@${iv27} is in the store; next: clever lock --accept && clever build")
+  0u8
+}
+
+// every dependency of clever.toml that is pinned by hash and not in the store, found on the
+// registry by its hash and stored (with what it depends on)
+fun cmdFetch(fs: &mut Fs, net: &mut Net, rng: &mut Rng, out: &mut Out, err: &mut Out, c: &Ctx, o: &Opts): U8 {
+  val dir = pkgDir(c, o)
+  val src = readFile(fs, join(dir, b"clever.toml"))
+  if (src == null) { return die(err, "no clever.toml in the current directory") }
+  val m = parseToml(src)
+  if (m.err.utf8.len > 0u64) { return die(err, "clever.toml: ${m.err}") }
+  var n = 0u64
+  for (i in 0u64 until m.kvs.len) {
+    val kv = m.kvs[i].share()
+    val h = if (kv.sec != "deps" || inlineField(kv.raw, b"path") != null || inlineField(kv.raw, b"git") != null) { "" }
+      else { inlineStr(kv.raw, b"hash") ?: "" }
+    if (h.utf8.len == 0u64) {
+    } else if (inStore(fs, c, h)) {
+      n = n + 1u64
+      say(out, "✓ ${kv.key}  $h  already in the store")
+    } else {
+    n = n + 1u64
+    var p = own(b"/v1/by-hash/")
+    p.append(h.utf8)
+    val r = get(net, rng, c, p)
+    if (!ok(r)) { return die(err, "dependency `${kv.key}` ($h): ${why(r)}") }
+    val bj = jparse(r.body)
+    val pname = ub(js(bj, "name"))
+    val idx = getIndex(net, rng, c, pname)
+    if (!idx.ok) { return die(err, idx.err.share()) }
+    val v = pickVersion(idx.json, ub(js(bj, "version")))
+    if (v.isNull()) { return die(err, "dependency `${kv.key}`: ${text(pname)} is not in its index") }
+    val e = storeClosure(fs, net, rng, out, c, pname, v)
+    if (e.utf8.len > 0u64) { return die(err, e) }
+    }
+  }
+  say(out, "$n registry dependencies in the store")
+  0u8
+}
+
+// ---- yank, search, info, trust, owner -------------------------------------------------------------
+
+fun cmdYank(fs: &mut Fs, net: &mut Net, rng: &mut Rng, out: &mut Out, err: &mut Out, c: &Ctx, o: &Opts): U8 {
+  val (name, ver) = splitSpec(o.arg(0u64))
+  if (name.len == 0u64 || ver.len == 0u64) { return die(err, "usage: clever-pkg yank <name>@<version> [--undo]") }
+  val body = jsonObject().with("name", jsonStr(text(name))).with("version", jsonStr(text(ver))).with("undo", jsonBool(o.flag(b"undo")))
+  val r = postJson(net, rng, c, b"/v1/yank", tokenFor(fs, c), body)
+  if (!ok(r)) { return die(err, why(r)) }
+  val j = jparse(r.body)
+  val what = if (jb(j, "yanked")) { "yanked" } else { "restored" }
+  say(out, "✓ ${text(name)}@${text(ver)} $what")
+  0u8
+}
+
+fun cmdSearch(net: &mut Net, rng: &mut Rng, out: &mut Out, err: &mut Out, c: &Ctx, o: &Opts): U8 {
+  var q = Bytes()
+  for (i in 0u64 until o.pos.len) {
+    if (i > 0u64) { q.push(32u8) }
+    q.append(o.pos[i])
+  }
+  var p = own(b"/v1/search?q=")
+  p.append(urlEncode(q))
+  if (o.flag(b"pure")) { p.append(b"&pure=1") }
+  if (o.flag(b"safe")) { p.append(b"&safe=1") }
+  val r = get(net, rng, c, p)
+  if (!ok(r)) { return die(err, why(r)) }
+  if (o.flag(b"json")) { out.println(r.body); return 0u8 }
+  val j = jparse(r.body)
+  val hits = j.get("hits") ?: jsonArray()
+  if (hits.size() == 0u64) { say(out, "no packages match"); return 0u8 }
+  for (i in 0u64 until hits.size()) {
+    val h = hits.at(i) ?: jsonNull()
+    val caps = jstrs(h, "caps")
+    val iv28 = joinStrs(caps, ", ", false)
+    val cs = if (caps.len > 0u64) { "caps [${iv28}]" } else { "pure" }
+    val un = jn(h, "unsafe")
+    val us = if (un == "0") { "0 unsafe" } else { "$un unsafe" }
+    val iv29 = jn(h, "downloads")
+    val iv30 = js(h, "latest")
+    val iv31 = js(h, "name")
+    say(out, "${iv31} ${iv30}  $cs  $us  ${iv29} dl")
+    val d = js(h, "description")
+    if (d.utf8.len > 0u64) { say(out, "  $d") }
+  }
+  0u8
+}
+
+fun cmdInfo(net: &mut Net, rng: &mut Rng, out: &mut Out, err: &mut Out, c: &Ctx, o: &Opts): U8 {
+  val name = o.arg(0u64)
+  if (name.len == 0u64) { return die(err, "usage: clever-pkg info <name>") }
+  val r = get(net, rng, c, cat(b"/v1/packages/", name))
+  if (!ok(r)) { return die(err, why(r)) }
+  if (o.flag(b"json")) { out.println(r.body); return 0u8 }
+  val x = jparse(r.body)
+  val latest = js(x, "latest")
+  val lt = if (latest.utf8.len > 0u64) { latest } else { "(no versions)" }
+  val iv32 = js(x, "description")
+  val iv33 = js(x, "name")
+  say(out, "${iv33} $lt  ${iv32}")
+  val owners = jstrs(x, "owners")
+  var os = ""
+  for (i in 0u64 until owners.len) { os = if (i == 0u64) { "@${owners[i]}" } else { "$os, @${owners[i]}" } }
+  val iv34 = if (owners.len == 0u64) { "—" } else { os }
+  say(out, "  owners     ${iv34}")
+  val iv35 = jn(x, "downloads")
+  say(out, "  downloads  ${iv35}")
+  val vs = x.get("versions") ?: jsonArray()
+  for (i in 0u64 until vs.size()) {
+    val v = vs.at(i) ?: jsonNull()
+    val ver = js(v, "version")
+    val vl = if (jb(v, "yanked")) { "$ver (yanked)" } else { padRight(ver, 10u64) }
+    val iv36 = js(v, "hash")
+    val iv37 = jn(v, "laws")
+    val iv38 = jn(v, "extern")
+    val iv39 = jn(v, "unsafe")
+    val iv40 = joinStrs(jstrs(v, "caps"), ", ", false)
+    say(out, "  $vl  caps [${iv40}]  unsafe ${iv39}  extern ${iv38}  laws ${iv37}  ${iv36}")
+  }
+  0u8
+}
+
+fun cmdTrust(fs: &mut Fs, net: &mut Net, rng: &mut Rng, out: &mut Out, err: &mut Out, c: &Ctx, o: &Opts): U8 {
+  val sub = o.arg(0u64)
+  val name = o.arg(1u64)
+  if (sub.len == 0u64 || name.len == 0u64) {
+    return die(err, "usage: clever-pkg trust add|remove|list <name> --repo OWNER/REPO --workflow FILE.yml [--environment ENV]")
+  }
+  var p = own(b"/v1/packages/")
+  p.append(name)
+  p.append(b"/trusted-publishers")
+  if (bytesEq(sub, b"list")) {
+    val r = get(net, rng, c, p)
+    if (!ok(r)) { return die(err, why(r)) }
+    val j = jparse(r.body)
+    val ts = j.get("trusted_publishers") ?: jsonArray()
+    for (i in 0u64 until ts.size()) {
+      val t = ts.at(i) ?: jsonNull()
+      val env = js(t, "environment")
+      val es = if (env.utf8.len > 0u64) { "  env $env" } else { "" }
+      val iv41 = js(t, "workflow")
+      val iv42 = js(t, "repository")
+      say(out, "${iv42}  ${iv41}$es")
+    }
+    return 0u8
+  }
+  val repo = text(o.get(b"repo") ?: Bytes())
+  val wf = text(o.get(b"workflow") ?: Bytes())
+  var body = jsonObject().with("repository", jsonStr(repo.share())).with("workflow", jsonStr(wf.share()))
+  val envo = o.get(b"environment")
+  if (envo != null) { body = body.with("environment", jsonStr(text(envo))) }
+  val remove = bytesEq(sub, b"remove")
+  val method = if (remove) { own(b"DELETE") } else { own(b"POST") }
+  val r = api(net, rng, c, method, p, tokenFor(fs, c), jsonBody(body), b"application/json", b"")
+  if (!ok(r)) { return die(err, why(r)) }
+  if (remove) { say(out, "✓ removed: $repo $wf from ${text(name)}") } else { say(out, "✓ trusted: $repo $wf may publish ${text(name)}") }
+  0u8
+}
+
+fun cmdOwner(fs: &mut Fs, net: &mut Net, rng: &mut Rng, out: &mut Out, err: &mut Out, c: &Ctx, o: &Opts): U8 {
+  val sub = o.arg(0u64)
+  val name = o.arg(1u64)
+  val login = o.arg(2u64)
+  if (!bytesEq(sub, b"add") || name.len == 0u64 || login.len == 0u64) { return die(err, "usage: clever-pkg owner add <name> <login>") }
+  var p = own(b"/v1/packages/")
+  p.append(name)
+  p.append(b"/owners")
+  val r = postJson(net, rng, c, p, tokenFor(fs, c), jsonObject().with("login", jsonStr(text(login))))
+  if (!ok(r)) { return die(err, why(r)) }
+  say(out, "✓ @${text(login)} now owns ${text(name)}")
+  0u8
+}
+
+fun help(): String {
+  val v = version()
+  val d = defaultRegistry()
+  "clever-pkg $v: the CleverLang package registry client\n\n  login   [--registry URL]            GitHub device-flow login (~/.clever/credentials.toml, mode 600)\n  logout | whoami\n  publish [--dry-run]                 pack, upload, print the edge-verification receipt\n  add     <name>[@version]            pin hash + verified caps in clever.toml, put it in the store\n  fetch                               every registry dependency of clever.toml into the store\n  yank    <name>@<version> [--undo]\n  search  <query> [--pure] [--safe]\n  info    <name>\n  trust   add|remove|list <name> --repo OWNER/REPO --workflow FILE.yml\n  owner   add <name> <login>\n  pack    [-o FILE]                   write the canonical tarball\n\nRegistry: --registry URL, else \$CLEVER_REGISTRY, else $d"
+}
+
+// the trust anchors: $CLEVER_PKG_CA's files first, then the built-in ones
+fun anchors(fs: &mut Fs, err: &mut Out, args: &Args): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  val extra = envB(args, b"CLEVER_PKG_CA")
+  var pos = 0u64
+  while (pos < extra.len) decreases (extra.len - pos) {
+    val e = indexOf(extra, 58u8, pos)
+    val p = extra.sub(pos, e - pos).toBuf()
+    pos = e + 1u64
+    val d = if (p.len == 0u64) { null } else { readFile(fs, p) }
+    if (p.len == 0u64) {
+    } else if (d == null) {
+      val line = "warning: CLEVER_PKG_CA: cannot read ${text(p)}"
+      err.println(line.utf8)
+    } else { out.push(d) }
+  }
+  val b = builtinAnchors()
+  for (i in 0u64 until b.len) { out.push(b[i].share()) }
+  out
+}
+
+fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val cmd = args.bytes(0u64)
+  val o = parseOpts(args)
+  if (cmd.len == 0u64 || bytesEq(cmd, b"help") || bytesEq(cmd, b"--help") || bytesEq(cmd, b"-h")) { say(out, help()); return 0u8 }
+  if (bytesEq(cmd, b"--version") || bytesEq(cmd, b"version")) { say(out, version()); return 0u8 }
+  val cwd = envB(args, b"CLEVER_PKG_CWD")
+  val home = envB(args, b"CLEVER_PKG_HOME")
+  val store = envB(args, b"CLEVER_PKG_STORE")
+  if (cwd.len == 0u64 || home.len == 0u64 || store.len == 0u64) {
+    return die(err, "run clever-pkg through its launcher (bin/clever-pkg or `clever pkg`): CLEVER_PKG_CWD, CLEVER_PKG_HOME and CLEVER_PKG_STORE are not set")
+  }
+  val ro = o.get(b"registry")
+  val re = envB(args, b"CLEVER_REGISTRY")
+  var reg = if (ro != null) { ro } else if (re.len > 0u64) { re } else { ub(defaultRegistry()) }
+  while (reg.len > 0u64 && reg[reg.len - 1u64] == 47u8) decreases (reg.len) { reg.truncate(reg.len - 1u64) }
+  val url = parseUrl(reg)
+  if (url == null) { return die(err, "the registry must be an https:// URL (or http:// on this machine): ${text(reg)}") }
+  val http = Http(url, anchors(fs, err, args), clock.wallNow() / 1000000000u64)
+  val c = Ctx(cwd, home, store, text(reg), http, envB(args, b"CLEVER_REGISTRY_TOKEN"), envB(args, b"CLEVER_OIDC_TOKEN"))
+  if (bytesEq(cmd, b"login")) { return cmdLogin(fs, net, rng, out, err, c, o) }
+  if (bytesEq(cmd, b"logout")) { return cmdLogout(fs, out, err, c) }
+  if (bytesEq(cmd, b"whoami")) { return cmdWhoami(fs, net, rng, out, err, c) }
+  if (bytesEq(cmd, b"publish")) { return cmdPublish(fs, net, rng, out, err, c, o) }
+  if (bytesEq(cmd, b"pack")) { return cmdPack(fs, out, err, c, o) }
+  if (bytesEq(cmd, b"add")) { return cmdAdd(fs, net, rng, out, err, c, o) }
+  if (bytesEq(cmd, b"fetch")) { return cmdFetch(fs, net, rng, out, err, c, o) }
+  if (bytesEq(cmd, b"yank")) { return cmdYank(fs, net, rng, out, err, c, o) }
+  if (bytesEq(cmd, b"search")) { return cmdSearch(net, rng, out, err, c, o) }
+  if (bytesEq(cmd, b"info")) { return cmdInfo(net, rng, out, err, c, o) }
+  if (bytesEq(cmd, b"trust")) { return cmdTrust(fs, net, rng, out, err, c, o) }
+  if (bytesEq(cmd, b"owner")) { return cmdOwner(fs, net, rng, out, err, c, o) }
+  die(err, "unknown command ${text(cmd)}\n\n${help()}")
+}

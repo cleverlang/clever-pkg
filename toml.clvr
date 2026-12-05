@@ -1,0 +1,298 @@
+package pkg
+
+// The TOML subset of clever.toml (cleverlang Clever/Pkg/Manifest.lean), clever-pkg.toml and
+// credentials.toml: comments, `[section]`, `[[array]]`, `key = value` on one line, where a
+// value is a string, an array, an inline table, a boolean or an integer. A document is the
+// list of its key/value lines; each keeps the raw text of its value, which the accessors
+// below read.
+
+// One `key = value` line: its section (`deps`, `[[registry]]`), which `[[..]]` table of that
+// name it is in (0, 1, ..), its key and the raw text of its value.
+data TomlKv(val sec: String, val idx: U64, val key: String, val raw: Bytes)
+
+data Toml(val kvs: Buf<TomlKv>, val sections: Buf<String>, val err: String)
+
+fun isWs(c: U8): Bool = c == 32u8 || c == 9u8 || c == 13u8
+
+// the line without its comment (a `#` outside a string)
+fun uncomment(l: &Bytes): Bytes {
+  var inStr = false
+  var esc = false
+  for (i in 0u64 until l.len) {
+    val c = l[i]
+    if (!inStr && c == 35u8) { return l.sub(0u64, i).toBuf() }
+    if (inStr && !esc && c == 34u8) { inStr = false } else if (!inStr && c == 34u8) { inStr = true }
+    esc = inStr && !esc && c == 92u8
+  }
+  l.toBuf()
+}
+
+fun trim(b: &Bytes): Bytes {
+  var s = 0u64
+  var e = b.len
+  while (s < e && isWs(b[s])) decreases (e - s) { s = s + 1u64 }
+  while (e > s && isWs(b[e - 1u64])) decreases (e) { e = e - 1u64 }
+  b.sub(s, e - s).toBuf()
+}
+
+fun isKeyChar(c: U8): Bool =
+  (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8
+
+// the end of the string that starts (with its `"`) at `i`, past the closing quote; b.len if
+// it is not closed
+fun strEnd(b: &Bytes, i: U64): U64 {
+  var j = i + 1u64
+  while (j < b.len) decreases (b.len - j) {
+    if (b[j] == 92u8) { j = j + 2u64 } else if (b[j] == 34u8) { return j + 1u64 } else { j = j + 1u64 }
+  }
+  b.len
+}
+
+// the end of the value that starts at `i` (arrays and inline tables with what they nest)
+fun valueEnd(b: &Bytes, i: U64): U64 {
+  if (i >= b.len) { return b.len }
+  val c = b[i]
+  if (c == 34u8) { return strEnd(b, i) }
+  if (c == 91u8 || c == 123u8) {
+    var depth = 0u64
+    var j = i
+    while (j < b.len) decreases (b.len - j) {
+      val d = b[j]
+      if (d == 34u8) { j = strEnd(b, j) } else {
+        if (d == 91u8 || d == 123u8) { depth = depth + 1u64 }
+        if (d == 93u8 || d == 125u8) {
+          depth = depth - 1u64
+          if (depth == 0u64) { return j + 1u64 }
+        }
+        j = j + 1u64
+      }
+    }
+    return b.len
+  }
+  var j = i
+  while (j < b.len && b[j] != 44u8 && b[j] != 125u8 && b[j] != 93u8 && !isWs(b[j])) decreases (b.len - j) { j = j + 1u64 }
+  j
+}
+
+// the text of a string value (escapes \" \\ \n \t), null if it is not one
+fun unquote(raw: &Bytes): String? {
+  val r = trim(raw)
+  if (r.len < 2u64 || r[0u64] != 34u8 || strEnd(r, 0u64) != r.len) { return null }
+  var o = Bytes()
+  var i = 1u64
+  while (i + 1u64 < r.len) decreases (r.len - i) {
+    val c = r[i]
+    if (c == 92u8 && i + 2u64 < r.len) {
+      val e = r[i + 1u64]
+      o.push(if (e == 110u8) { 10u8 } else if (e == 116u8) { 9u8 } else { e })
+      i = i + 2u64
+    } else { o.push(c); i = i + 1u64 }
+  }
+  String.fromUtf8(o)
+}
+
+fun quote(s: &String): String {
+  var o = Bytes()
+  o.push(34u8)
+  val b = s.utf8
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 34u8 || c == 92u8) { o.push(92u8) }
+    o.push(c)
+  }
+  o.push(34u8)
+  text(o)
+}
+
+fun skipWs(b: &Bytes, i: U64): U64 {
+  var j = i
+  while (j < b.len && (isWs(b[j]) || b[j] == 10u8)) decreases (b.len - j) { j = j + 1u64 }
+  j
+}
+
+// the strings of an array value (`["a", "b"]`); other elements are skipped
+fun strArray(raw: &Bytes): Buf<String> {
+  var out = Buf<String>()
+  val r = trim(raw)
+  if (r.len < 2u64 || r[0u64] != 91u8) { return out }
+  var i = 1u64
+  while (i < r.len) decreases (r.len - i) {
+    i = skipWs(r, i)
+    if (i >= r.len || r[i] == 93u8) { break }
+    val e = valueEnd(r, i)
+    val s = unquote(r.sub(i, e - i).toBuf())
+    if (s != null) { out.push(s) }
+    i = skipWs(r, if (e > i) { e } else { i + 1u64 })
+    if (i < r.len && r[i] == 44u8) { i = i + 1u64 }
+  }
+  out
+}
+
+// the raw value of key `k` of an inline table (`{ path = "x", hash = "y" }`); null if absent
+fun inlineField(raw: &Bytes, k: &Bytes): Bytes? {
+  val r = trim(raw)
+  if (r.len < 2u64 || r[0u64] != 123u8) { return null }
+  var i = 1u64
+  while (i < r.len) decreases (r.len - i) {
+    i = skipWs(r, i)
+    if (i >= r.len || r[i] == 125u8) { break }
+    var key = Bytes()
+    if (r[i] == 34u8) {
+      val e = strEnd(r, i)
+      key = ub(unquote(r.sub(i, e - i).toBuf()) ?: "")
+      i = e
+    } else {
+      val s = i
+      while (i < r.len && isKeyChar(r[i])) decreases (r.len - i) { i = i + 1u64 }
+      key = r.sub(s, i - s).toBuf()
+    }
+    i = skipWs(r, i)
+    if (i >= r.len || r[i] != 61u8) { return null }
+    i = skipWs(r, i + 1u64)
+    val e = valueEnd(r, i)
+    if (bytesEq(key, k)) { return r.sub(i, e - i).toBuf() }
+    i = skipWs(r, if (e > i) { e } else { i + 1u64 })
+    if (i < r.len && r[i] == 44u8) { i = i + 1u64 }
+  }
+  null
+}
+
+fun inlineStr(raw: &Bytes, k: &Bytes): String? {
+  val v = inlineField(raw, k)
+  if (v == null) { return null }
+  unquote(v)
+}
+
+fun parseToml(src: &Bytes): Toml {
+  var kvs = Buf<TomlKv>()
+  var secs = Buf<String>()
+  var sec = ""
+  var idx = 0u64
+  var lineNo = 0u64
+  var pos = 0u64
+  while (pos < src.len) decreases (src.len - pos) {
+    val nl = indexOf(src, 10u8, pos)
+    val l = trim(uncomment(src.sub(pos, nl - pos).toBuf()))
+    pos = nl + 1u64
+    lineNo = lineNo + 1u64
+    if (l.len == 0u64) {
+    } else if (l[0u64] == 91u8) {
+      val arr = l.len >= 2u64 && l[1u64] == 91u8
+      val close = if (arr) { 2u64 } else { 1u64 }
+      if (l.len < 2u64 * close || l[l.len - 1u64] != 93u8 || (arr && l[l.len - 2u64] != 93u8)) {
+        return Toml(kvs, secs, "line $lineNo: bad section header")
+      }
+      val name = text(trim(l.sub(close, l.len - 2u64 * close).toBuf()))
+      val full = if (arr) { "[[$name]]" } else { name }
+      var n = 0u64
+      for (i in 0u64 until secs.len) { if (secs[i] == full) { n = n + 1u64 } }
+      secs.push(full.share())
+      sec = full
+      idx = n
+    } else {
+    var i = 0u64
+    var key = Bytes()
+    if (l[0u64] == 34u8) {
+      val e = strEnd(l, 0u64)
+      key = ub(unquote(l.sub(0u64, e).toBuf()) ?: "")
+      i = e
+    } else {
+      while (i < l.len && isKeyChar(l[i])) decreases (l.len - i) { i = i + 1u64 }
+      key = l.sub(0u64, i).toBuf()
+    }
+    if (key.len == 0u64) { return Toml(kvs, secs, "line $lineNo: expected a key") }
+    i = skipWs(l, i)
+    if (i >= l.len || l[i] != 61u8) { return Toml(kvs, secs, "line $lineNo: expected = after ${text(key)}") }
+    i = skipWs(l, i + 1u64)
+    val e = valueEnd(l, i)
+    if (e == i || skipWs(l, e) != l.len) { return Toml(kvs, secs, "line $lineNo: expected one value") }
+    kvs.push(TomlKv(sec.share(), idx, text(key), l.sub(i, e - i).toBuf()))
+    }
+  }
+  Toml(kvs, secs, "")
+}
+
+fun Toml.has(&this, sec: &String): Bool {
+  for (i in 0u64 until this.sections.len) { if (this.sections[i] == sec) { return true } }
+  false
+}
+
+// the raw value of `key` in section `sec` (its first table), null if absent
+fun Toml.raw(&this, sec: &String, key: &String): Bytes? {
+  for (i in 0u64 until this.kvs.len) {
+    val kv = this.kvs[i].share()
+    if (kv.sec == sec && kv.key == key) { return kv.raw.share() }
+  }
+  null
+}
+
+fun Toml.str(&this, sec: &String, key: &String): String? {
+  val r = this.raw(sec, key)
+  if (r == null) { return null }
+  unquote(r)
+}
+
+// ---- editing clever.toml ------------------------------------------------------------------
+
+// `line` as the `[deps]` entry of `key`: in place of the old one, else after the last line
+// of `[deps]`, else in a new `[deps]` section at the end
+fun setDep(src: &Bytes, key: &String, line: &String): Bytes {
+  var lines = Buf<Bytes>()
+  var pos = 0u64
+  while (pos <= src.len) decreases (src.len + 1u64 - pos) {
+    val nl = indexOf(src, 10u8, pos)
+    lines.push(src.sub(pos, nl - pos).toBuf())
+    pos = nl + 1u64
+  }
+  var sec = Bytes()
+  var depsEnd = lines.len
+  var replaced = false
+  val kb = key.utf8
+  val qk = ub(quote(key))
+  for (i in 0u64 until lines.len) {
+    val t = trim(lines[i])
+    if (t.len > 0u64 && t[0u64] == 91u8) { sec = t.share() }
+    if (bytesEq(sec, b"[deps]")) {
+      var k = 0u64
+      while (k < t.len && isKeyChar(t[k])) decreases (t.len - k) { k = k + 1u64 }
+      val bare = bytesEq(t.sub(0u64, k).toBuf(), kb)
+      val quoted = startsWith(t, qk)
+      if (bare || quoted) {
+        val rest = trim(t.sub(if (bare) { k } else { qk.len }, t.len - (if (bare) { k } else { qk.len })).toBuf())
+        if (rest.len > 0u64 && rest[0u64] == 61u8) { lines[i] = ub(line); replaced = true }
+      }
+      if (t.len > 0u64) { depsEnd = i }
+    }
+  }
+  var out = Bytes()
+  if (!replaced && depsEnd < lines.len) {
+    for (i in 0u64 until lines.len) {
+      out.append(lines[i])
+      if (i + 1u64 < lines.len) { out.push(10u8) }
+      if (i == depsEnd) { out.append(line.utf8); out.push(10u8) }
+    }
+  } else {
+    for (i in 0u64 until lines.len) {
+      out.append(lines[i])
+      if (i + 1u64 < lines.len) { out.push(10u8) }
+    }
+    if (!replaced) {
+      while (out.len > 0u64 && out[out.len - 1u64] == 10u8) decreases (out.len) { out.truncate(out.len - 1u64) }
+      out.append(b"\n\n[deps]\n")
+      out.append(line.utf8)
+      out.push(10u8)
+    }
+  }
+  // one line break at the end
+  while (out.len > 0u64 && out[out.len - 1u64] == 10u8) decreases (out.len) { out.truncate(out.len - 1u64) }
+  out.push(10u8)
+  out
+}
+
+// a key as TOML writes it: bare when it can be, else quoted
+fun tomlKey(k: &String): String {
+  val b = k.utf8
+  var bare = b.len > 0u64
+  for (i in 0u64 until b.len) { if (!isKeyChar(b[i])) { bare = false } }
+  if (bare) { k.share() } else { quote(k) }
+}

@@ -1,0 +1,134 @@
+#!/bin/sh
+# clever-pkg: the launcher of the CleverLang package registry client.
+#
+# The client (libexec/clever-pkg, written in CleverLang) runs in the kernel sandbox: it can
+# read and write files only below one directory, CLEVER_ROOT, and cannot start a process.
+# This script picks that directory, the nearest one above both the working directory and
+# ~/.clever (and $CLEVER_CACHE, and the files of $CLEVER_PKG_CA), and passes the paths the
+# client needs relative to it. It also creates ~/.clever/credentials.toml with mode 600
+# before the client writes a token into it.
+set -eu
+
+die() { printf 'clever-pkg: %s\n' "$*" >&2; exit 1; }
+
+here=$(cd "$(dirname "$0")" && pwd -P)
+exe=${CLEVER_PKG_EXE:-}
+if [ -z "$exe" ]; then
+    for c in "$here/../libexec/clever-pkg" "$here/../lib/clever-pkg/clever-pkg"; do
+        [ -x "$c" ] && { exe=$c; break; }
+    done
+fi
+[ -n "$exe" ] && [ -x "$exe" ] || die "the client is missing (looked in $here/../libexec)"
+
+[ -n "${HOME:-}" ] || die 'HOME is not set'
+mkdir -p "$HOME/.clever"
+dot=$(cd "$HOME/.clever" && pwd -P)
+if [ -n "${CLEVER_CACHE:-}" ]; then store_dir=$CLEVER_CACHE/store; else store_dir=$dot/store; fi
+mkdir -p "$store_dir"
+store=$(cd "$store_dir" && pwd -P)
+cwd=$(pwd -P)
+
+creds=$dot/credentials.toml
+if [ ! -e "$creds" ]; then (umask 077 && : > "$creds"); fi
+chmod 600 "$creds" 2>/dev/null || true
+
+# the nearest directory above `root` that also holds $1
+root=$cwd
+widen() {
+    while :; do
+        case $1 in "$root"|"$root"/*) return ;; esac
+        [ "$root" = / ] && return
+        root=$(dirname "$root")
+    done
+}
+widen "$dot"
+widen "$store"
+ca=
+if [ -n "${CLEVER_PKG_CA:-}" ]; then
+    old_ifs=$IFS; IFS=:
+    for f in $CLEVER_PKG_CA; do
+        [ -n "$f" ] || continue
+        [ -f "$f" ] || die "CLEVER_PKG_CA: no file $f"
+        a=$(cd "$(dirname "$f")" && pwd -P)/$(basename "$f")
+        widen "$a"
+        ca="$ca${ca:+:}$a"
+    done
+    IFS=$old_ifs
+fi
+# -o FILE and --dir DIR name paths: made absolute here, inside the root, and passed below it
+abspath() {
+    case $1 in /*) p=$1 ;; *) p=$cwd/$1 ;; esac
+    d=$(dirname "$p")
+    [ -d "$d" ] || die "no directory $d"
+    printf '%s/%s' "$(cd "$d" && pwd -P)" "$(basename "$p")"
+}
+absdir() {
+    case $1 in /*) p=$1 ;; *) p=$cwd/$1 ;; esac
+    [ -d "$p" ] || die "no directory $p"
+    (cd "$p" && pwd -P)
+}
+prev=
+for a in "$@"; do
+    case $prev in
+        -o) widen "$(abspath "$a")" ;;
+        --dir) widen "$(absdir "$a")" ;;
+    esac
+    case $a in --dir=*) widen "$(absdir "${a#--dir=}")" ;; esac
+    prev=$a
+done
+
+# the working directory itself must be a path below the root
+[ "$root" = "$cwd" ] && root=$(dirname "$cwd")
+
+rel() {
+    if [ "$root" = / ]; then printf '%s' "${1#/}"; else printf '%s' "${1#"$root"/}"; fi
+}
+cas=
+if [ -n "$ca" ]; then
+    old_ifs=$IFS; IFS=:
+    for a in $ca; do cas="$cas${cas:+:}$(rel "$a")"; done
+    IFS=$old_ifs
+fi
+
+# the arguments again, with those paths below the root
+n=$#
+prev=
+i=0
+for a in "$@"; do
+    i=$((i + 1))
+    case $prev in
+        -o) set -- "$@" "$(rel "$(abspath "$a")")" --o-shown "$a" ;;
+        --dir) set -- "$@" "$(rel "$(absdir "$a")")" ;;
+        *) case $a in
+               --dir=*) set -- "$@" --dir "$(rel "$(absdir "${a#--dir=}")")" ;;
+               *) set -- "$@" "$a" ;;
+           esac ;;
+    esac
+    prev=$a
+done
+shift "$n"
+
+# Trusted publishing from GitHub Actions: the job's OIDC token comes from GitHub's token
+# service, which the client cannot reach under its sandbox (another host and certificate
+# chain), so it is fetched here and handed over; the client exchanges it at the registry.
+if [ "${1:-}" = publish ] && [ -z "${CLEVER_REGISTRY_TOKEN:-}" ] && [ -z "${CLEVER_OIDC_TOKEN:-}" ] &&
+   [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+    reg=${CLEVER_REGISTRY:-https://pkg.cleverlang.org}
+    prev=
+    for a in "$@"; do
+        [ "$prev" = --registry ] && reg=$a
+        case $a in --registry=*) reg=${a#--registry=} ;; esac
+        prev=$a
+    done
+    aud=${reg#*://}; aud=${aud%%/*}; aud=${aud%%:*}
+    case $aud in localhost|127.0.0.1) aud=pkg.cleverlang.org ;; esac
+    command -v curl > /dev/null 2>&1 || die 'trusted publishing needs curl for the GitHub OIDC token'
+    j=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$aud") ||
+        die 'GitHub OIDC token request failed'
+    CLEVER_OIDC_TOKEN=$(printf '%s' "$j" | sed -n 's/.*"value"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+    [ -n "$CLEVER_OIDC_TOKEN" ] || die 'GitHub OIDC token: no value in the answer'
+    export CLEVER_OIDC_TOKEN
+fi
+
+CLEVER_ROOT=$root CLEVER_PKG_CWD=$(rel "$cwd") CLEVER_PKG_HOME=$(rel "$dot") CLEVER_PKG_STORE=$(rel "$store") \
+    CLEVER_PKG_CA=$cas exec "$exe" "$@"
