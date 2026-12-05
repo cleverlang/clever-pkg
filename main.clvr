@@ -168,7 +168,8 @@ fun api(net: &mut Net, rng: &mut Rng, clock: &mut Clock, http: &mut Client, c: &
   ctype: &Bytes, extra: &Bytes): Response {
   val u = "${c.reg}${text(path)}"
   var req = request(text(method), u)
-  if (token.len > 0u64) { req = req.bearer(text(token)) }
+  // a token is never sent on to wherever a redirect points
+  if (token.len > 0u64) { req = req.bearer(text(token)).noRedirects() }
   if (body.len > 0u64) { req = req.body(body.toBuf(), text(ctype)) }
   // extra: "Name: value\r\n" lines
   var pos = 0u64
@@ -971,7 +972,7 @@ fun main(io: Io): U8 {
     return die(err, "the registry must be an https:// URL (or http:// on this machine): ${text(reg)}")
   }
   // the trust anchors: $CLEVER_PKG_CA's files first, then the built-in ones
-  var http = webClient().userAgent(ua()).timeout(60000u64)
+  var http = webClient().userAgent(ua()).timeout(60000u64).maxBody(67108864u64)   // 64 MiB
   val extra = anchors(fs, err, args)
   var k = extra.len
   while (k > 0u64) decreases (k) { k = k - 1u64; http = http.trust(extra[k].share()) }
