@@ -2,7 +2,7 @@
 # Builds clever-pkg for every platform and packs the release files into OUT_DIR:
 #   clever-pkg-VERSION-PLATFORM.tar.gz (+ .sha256: "HASH SIZE TOP"), and the same as
 #   clever-pkg-PLATFORM.tar.gz (the latest), and install-pkg.sh.
-# Each archive holds TOP/bin/clever-pkg (the launcher), TOP/libexec/clever-pkg, LICENSE.
+# Each archive holds TOP/bin/clever-pkg (the launcher), TOP/libexec/clever-pkg, LICENSE, NOTICE.
 #   tools/pack.sh OUT_DIR      (CLEVER: the compiler; it must support --platform)
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,6 +23,7 @@ for p in darwin-arm64 linux-x86_64 linux-arm64; do
     cp launcher/clever-pkg "$st/$top/bin/clever-pkg"
     cp "$exe" "$st/$top/libexec/clever-pkg"
     [ -f LICENSE ] && cp LICENSE "$st/$top/"
+    [ -f NOTICE ] && cp NOTICE "$st/$top/"
     chmod 755 "$st/$top/bin/clever-pkg" "$st/$top/libexec/clever-pkg"
     # reproducible: sorted names, no owners, a fixed time
     find "$st/$top" -exec touch -h -t 202601010000 {} +

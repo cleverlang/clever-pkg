@@ -31,3 +31,7 @@ that picks that directory and does the steps that need a process: building progr
 
 Releases: `tools/pack.sh OUT` builds darwin-arm64, linux-x86_64 and linux-arm64 archives,
 their `.sha256` files and `install-pkg.sh`.
+
+## License
+
+clever-pkg is licensed under the [Apache License 2.0 with LLVM Exceptions](LICENSE) (`Apache-2.0 WITH LLVM-exception`), like the rest of CleverLang. It covers every version of this repository, including commits made before the license file was added. See [NOTICE](NOTICE).
