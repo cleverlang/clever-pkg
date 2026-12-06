@@ -1,7 +1,7 @@
 # clever.lock (SPEC-v3 §8.4): the trust surface of every dependency this package
 # uses. Written by `clever lock --accept`; `clever build` fails when it differs.
 version 1
-toolchain clever sha256:14827ffd6ff029d88fc290ca260709be486e96b17dd31baf76c6644ca59b1684
+toolchain clever sha256:63f2de4addf6af64f38bdd16d186830cc82bfe98ffc595b80d7d88b5ded4feda
 dep crypto
   def crypto::/hash::sha512::K const code=sha256:ca3bed1f6a85fa9c1f6c19b78f00dce7c6f68cbe2bd4f9b4bf55f4d96b7e7be9 spec=sha256:b3286a98c283ffe5e8fc79b75c83599b324678821b2ebaf2ddb33d6975948703
   def crypto::/pq::mlkem768::fqBarrettSecret fun code=sha256:195aac78b8352f5915d0847ed7ee2324c76060174728ba688a3c61d42e19b76d spec=sha256:99d09be579a648e1516f4991b336857b4fd820d2fb408aea8bab36a40d099954 sig=(U16): U16
