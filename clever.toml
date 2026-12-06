@@ -2,8 +2,8 @@
 name = "pkg"
 
 [deps]
-web = { hash = "sha256:9085d39a444ec8ad7d362c8f953f11a4554d1b75c5261c1de04c933e64267e24", caps = ["Clock", "Net", "Rng"] }  # web@0.1.0 https://pkg.cleverlang.org/tarballs/web/web-0.1.0.tar.gz
-crypto = { hash = "sha256:19768e766c353b1986763495120152f8916b4512d322bdc1551b1e2a692610e2", caps = [] }  # crypto@0.1.0 https://pkg.cleverlang.org/tarballs/crypto/crypto-0.1.0.tar.gz
+web = { hash = "sha256:6a38f40ef667dca0e10c7202860433857e4a8957bf893e6766309da0564a443b", caps = ["Clock", "Net", "Rng"] }  # web@0.1.0 https://pkg.cleverlang.org/tarballs/web/web-0.1.0.tar.gz
+crypto = { hash = "sha256:638a3a063fdc7f58702f1d75dfefb0c91a29ed7957553558733f9e8418c22b18", caps = [] }  # crypto@0.2.0
 gzip = { hash = "sha256:1721cd90c311b5b719e1b60d19e275033dcd687ba84cc28b253680d65b457a13", caps = [] }  # gzip@0.1.0 https://pkg.cleverlang.org/tarballs/gzip/gzip-0.1.0.tar.gz
 
 [[bin]]

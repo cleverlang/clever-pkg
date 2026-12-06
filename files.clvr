@@ -10,7 +10,7 @@ package pkg
 // cleverlang's: SHA-256 over `path \0 size \0 bytes` for clever.toml, the sources and the
 // link objects, in byte order.
 
-import crypto.{sha256_init, sha256_update, sha256_final}
+import crypto.hash.{sha256_init, sha256_update, sha256_final}
 import gzip.{gunzip, gzipSize, gzipWorkspaceSize, gzipIsError, gzipErrorCode}
 
 const TARBALL_MAX: U64 = 2097152u64       // the registry's limit: 2 MiB
@@ -82,8 +82,64 @@ fun listDir(fs: &mut Fs, dir: &Bytes): Buf<Bytes> {
 fun endsWith(a: &Bytes, s: &Bytes): Bool =
   a.len >= s.len && bytesEq(a.sub(a.len - s.len, s.len).toBuf(), s)
 
-fun isSource(p: &Bytes): Bool =
+fun isFlatSource(p: &Bytes): Bool =
   indexOf(p, 47u8, 0u64) == p.len && (endsWith(p, b".clvr") || endsWith(p, b".clv"))
+
+fun isModDirName(c: &Bytes): Bool {
+  if (c.len == 0u64) { return false }
+  val c0 = c[0u64]
+  if (c0 < 97u8 || c0 > 122u8) { return false }
+  for (i in 1u64 until c.len) {
+    val ch = c[i]
+    val ok = (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8) || ch == 95u8
+    if (!ok) { return false }
+  }
+  true
+}
+
+fun isSrcSource(p: &Bytes): Bool {
+  if (!startsWith(p, b"src/") || !(endsWith(p, b".clvr") || endsWith(p, b".clv"))) { return false }
+  var i = 4u64
+  while (i < p.len) decreases (p.len - i) {
+    val s = indexOf(p, 47u8, i)
+    if (s >= p.len) { return true }
+    if (!isModDirName(p.sub(i, s - i).toBuf())) { return false }
+    i = s + 1u64
+  }
+  true
+}
+
+fun isSource(p: &Bytes): Bool = isFlatSource(p) || isSrcSource(p)
+
+// walk `dir/src` recursively (SPEC-v3 §8.10), returning relative paths `src/.../*.clvr`
+fun listSrcFiles(fs: &mut Fs, dir: &Bytes): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  val srcRoot = join(dir, b"src")
+  if (fs.isDir(srcRoot) != 1u64) { return out }
+  var q = Buf<Bytes>()
+  var s0 = Bytes()
+  s0.append(b"src")
+  q.push(s0)
+  var qi = 0u64
+  while (qi < q.len) decreases (100000u64 - qi) {
+    if (qi >= 100000u64) { break }
+    val rel = q[qi].share()
+    val cur = join(dir, rel)
+    val es = listDir(fs, cur)
+    for (k in 0u64 until es.len) {
+      val nm = es[k].share()
+      val rp = join(rel, nm)
+      val fp = join(cur, nm)
+      if (fs.isDir(fp) == 1u64) {
+        if (isModDirName(nm) && readFile(fs, join(fp, b"clever.toml")) == null) { q.push(rp) }
+      } else if (endsWith(nm, b".clvr") || endsWith(nm, b".clv")) {
+        out.push(rp)
+      }
+    }
+    qi = qi + 1u64
+  }
+  out
+}
 
 fun upperAscii(b: &Bytes): Bytes {
   var o = Bytes.withCapacity(b.len)
