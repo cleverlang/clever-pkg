@@ -1,5 +1,9 @@
 package pkg
 
+import self.util.*
+import self.toml.*
+import self.archive.*
+
 // clever-pkg: the CleverLang package registry client (pkg.cleverlang.org), in CleverLang.
 //
 //   clever-pkg login   [--registry URL] [--dev LOGIN]

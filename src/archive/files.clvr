@@ -1,5 +1,8 @@
 package pkg
 
+import self.util.*
+import self.toml.*
+
 // Files, canonical tarballs and the store.
 //
 // A package's files (cleverlang Clever/Pkg/Load.lean `packageFiles`, plus the registry's

@@ -2,10 +2,10 @@
 name = "pkg"
 
 [deps]
-web = { hash = "sha256:6a38f40ef667dca0e10c7202860433857e4a8957bf893e6766309da0564a443b", caps = ["Clock", "Net", "Rng"] }  # web@0.1.0 https://pkg.cleverlang.org/tarballs/web/web-0.1.0.tar.gz
+web = { hash = "sha256:4d19f3cc780879e6107e32ebcfcf2e3158f5d39e3d90ca58f1ddea81498cedfe", caps = ["Clock", "Net", "Rng"] }  # web@0.1.0 https://pkg.cleverlang.org/tarballs/web/web-0.1.0.tar.gz
 crypto = { hash = "sha256:638a3a063fdc7f58702f1d75dfefb0c91a29ed7957553558733f9e8418c22b18", caps = [] }  # crypto@0.2.0
-gzip = { hash = "sha256:1721cd90c311b5b719e1b60d19e275033dcd687ba84cc28b253680d65b457a13", caps = [] }  # gzip@0.1.0 https://pkg.cleverlang.org/tarballs/gzip/gzip-0.1.0.tar.gz
+gzip = { hash = "sha256:5d4e400360857df1d0e41e4d6b98c0dfc7de0e4744b027eb44348c215e3ff375", caps = [] }  # gzip@0.1.0 https://pkg.cleverlang.org/tarballs/gzip/gzip-0.1.0.tar.gz
 
 [[bin]]
 name = "clever-pkg"
-entry = "main.clvr"
+entry = "src/main.clvr"
