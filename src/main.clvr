@@ -34,7 +34,7 @@ import web.{Client, Response, request, webClient, parseUrl}
 
 @sandbox(connect = [443, 8787])
 
-fun version(): String = "0.1.0"
+fun version(): String = "0.2.0"
 fun defaultRegistry(): String = "https://pkg.cleverlang.org"
 
 // ---- arguments ------------------------------------------------------------------------------
