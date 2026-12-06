@@ -1,5 +1,7 @@
 package pkg
 
+import self.util.*
+
 // The TOML subset of clever.toml (cleverlang Clever/Pkg/Manifest.lean), clever-pkg.toml and
 // credentials.toml: comments, `[section]`, `[[array]]`, `key = value` on one line, where a
 // value is a string, an array, an inline table, a boolean or an integer. A document is the

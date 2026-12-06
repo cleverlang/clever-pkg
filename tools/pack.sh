@@ -8,7 +8,7 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 out=$(mkdir -p "$1" && cd "$1" && pwd)
 clv=${CLEVER:-clever}
-v=$(sed -n 's/^fun version(): String = "\(.*\)"$/\1/p' "$here/main.clvr")
+v=$(sed -n 's/^fun version(): String = "\(.*\)"$/\1/p' "$here/src/main.clvr")
 [ -n "$v" ] || { echo 'pack: no version in main.clvr' >&2; exit 1; }
 cd "$here"
 for p in darwin-arm64 linux-x86_64 linux-arm64; do

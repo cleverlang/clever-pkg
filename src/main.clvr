@@ -1,5 +1,9 @@
 package pkg
 
+import self.util.*
+import self.toml.*
+import self.archive.*
+
 // clever-pkg: the CleverLang package registry client (pkg.cleverlang.org), in CleverLang.
 //
 //   clever-pkg login   [--registry URL] [--dev LOGIN]
@@ -25,12 +29,12 @@ package pkg
 // CI), CLEVER_OIDC_TOKEN (a GitHub Actions OIDC token for trusted publishing), CLEVER_PKG_CA
 // (more trust anchors: DER files below CLEVER_ROOT, `:`-separated).
 
-import std.*
+import std.json.*
 import web.{Client, Response, request, webClient, parseUrl}
 
 @sandbox(connect = [443, 8787])
 
-fun version(): String = "0.1.0"
+fun version(): String = "0.2.0"
 fun defaultRegistry(): String = "https://pkg.cleverlang.org"
 
 // ---- arguments ------------------------------------------------------------------------------
@@ -359,12 +363,21 @@ fun buildPackage(fs: &mut Fs, dir: &Bytes): Built {
     for (i in 0u64 until os.len) { objects.push(ub(os[i])) }
   }
   var names = Buf<Bytes>()
+  var anyFlat = false
   val entries = listDir(fs, dir)
   for (i in 0u64 until entries.len) {
     val n = entries[i].share()
     val p = join(dir, n)
-    if (fs.isDir(p) != 1u64 && (bytesEq(n, b"clever.toml") || bytesEq(n, b"clever-pkg.toml") || isSource(n) || isDocFile(n))) { names.push(n) }
+    if (fs.isDir(p) != 1u64) {
+      if (isFlatSource(n)) { anyFlat = true }
+      if (bytesEq(n, b"clever.toml") || bytesEq(n, b"clever-pkg.toml") || isFlatSource(n) || isDocFile(n)) { names.push(n) }
+    }
   }
+  val srcFiles = listSrcFiles(fs, dir)
+  if (anyFlat && srcFiles.len > 0u64) {
+    return builtErr("mixed layout: package has both root .clvr files and files under src/")
+  }
+  for (i in 0u64 until srcFiles.len) { names.push(srcFiles[i].share()) }
   for (i in 0u64 until objects.len) {
     val o = objects[i].share()
     if (!safeRel(o)) { return builtErr("[link] object ${text(o)} must be a path inside the package") }
@@ -380,7 +393,7 @@ fun buildPackage(fs: &mut Fs, dir: &Bytes): Built {
     if (isSource(sorted[i])) { anySource = true }
     files.push(PFile(sorted[i].share(), body))
   }
-  if (!anySource) { return builtErr("no .clvr files next to clever.toml") }
+  if (!anySource) { return builtErr("no .clvr files next to clever.toml or under src/") }
   val tar = tarFiles(files)
   if (tar.len == 0u64) { return builtErr("a path is too long for a ustar archive") }
   val tgz = gzipBytes(tar)
